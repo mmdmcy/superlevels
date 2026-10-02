@@ -70,7 +70,10 @@ function switchToPage(page) {
   if (page === "xdim") loadXDim();
   if (page === "jstoggle") loadJsToggle();
   if (page === "livecss") loadLiveCSS();
-  if (page === "unhook") loadUnhook();
+  if (page === "unhook") {
+    loadUnhook();
+    loadAmbient();
+  }
   if (page === "xunhook") loadXUnhook();
   if (page === "volume") loadVolume();
   if (page === "jsonformat") loadJsonFormat();
@@ -730,6 +733,81 @@ unhookToggle.addEventListener("change", async () => {
   if (tab) {
     chrome.tabs.sendMessage(tab.id, { type: "unhook_toggle", enabled }).catch(() => {});
   }
+});
+
+// ═══════════════════════════════════
+//  YouTube Ambient Light
+// ═══════════════════════════════════
+const ambientToggle = document.getElementById("ambientToggle");
+const ambientSliders = document.getElementById("ambientSliders");
+const ambientRemoveBars = document.getElementById("ambientRemoveBars");
+const ambientReset = document.getElementById("ambientReset");
+const ambientRanges = ambientSliders.querySelectorAll('input[type="range"]');
+
+const AMBIENT_DEFAULTS = {
+  enabled: true,
+  intensity: 80,
+  blur: 30,
+  spread: 45,
+  edge: 15,
+  detail: 60,
+  saturation: 120,
+  brightness: 100,
+  fps: 30,
+  videoSize: 100,
+  removeBars: true,
+};
+
+let ambientSettings = { ...AMBIENT_DEFAULTS };
+let ambientSaveTimer = null;
+
+function renderAmbient() {
+  ambientToggle.checked = ambientSettings.enabled;
+  ambientSliders.classList.toggle("off", !ambientSettings.enabled);
+  ambientRemoveBars.checked = ambientSettings.removeBars;
+  ambientRanges.forEach((range) => {
+    range.value = String(ambientSettings[range.dataset.key]);
+    const label = range.nextElementSibling;
+    label.textContent = `${range.value}${label.dataset.unit}`;
+  });
+}
+
+function saveAmbient(delay = 0) {
+  clearTimeout(ambientSaveTimer);
+  ambientSaveTimer = setTimeout(() => {
+    chrome.storage.local.set({ ambient_settings: ambientSettings }).catch(() => {});
+  }, delay);
+}
+
+async function loadAmbient() {
+  const data = await chrome.storage.local.get(["ambient_settings"]);
+  ambientSettings = { ...AMBIENT_DEFAULTS, ...(data.ambient_settings || {}) };
+  renderAmbient();
+}
+
+ambientToggle.addEventListener("change", () => {
+  ambientSettings.enabled = ambientToggle.checked;
+  renderAmbient();
+  saveAmbient();
+});
+
+ambientRemoveBars.addEventListener("change", () => {
+  ambientSettings.removeBars = ambientRemoveBars.checked;
+  saveAmbient();
+});
+
+ambientRanges.forEach((range) => {
+  range.addEventListener("input", () => {
+    ambientSettings[range.dataset.key] = Number(range.value);
+    renderAmbient();
+    saveAmbient(60);
+  });
+});
+
+ambientReset.addEventListener("click", () => {
+  ambientSettings = { ...AMBIENT_DEFAULTS };
+  renderAmbient();
+  saveAmbient();
 });
 
 // ═══════════════════════════════════

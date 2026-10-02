@@ -24,6 +24,7 @@ This fork targets Firefox, Brave, Chromium, and Microsoft Edge. It intentionally
 - ⚡ JS Toggle: disable JavaScript per site where the browser exposes `contentSettings.javascript`.
 - 🎨 Live CSS Editor: per-domain custom CSS with live preview.
 - 📺 YouTube Unhook: hide recommendations, Shorts shelves, sidebar suggestions, and end screens.
+- ✨ YouTube Ambient Light: continue the video past the player by mirroring its edges outward, sharp near the picture and softly blurred further out (default, theater, and fullscreen), with intensity, outer blur, spread, edge size, detail, saturation, brightness, video size, framerate cap, and automatic black-bar removal. Rendered locally from a tiny canvas; nothing leaves the page.
 - 🖼 Picture-in-Picture: pop the largest video on the current tab into PiP.
 - `{}` JSON Formatter: format pure JSON response pages with highlighting and collapsible sections.
 - 🔊 Volume Booster: amplify audio and video from 100–500%, saved per site. Brave Origin/Chromium captures the tab's final audio output for DRM-friendly processing; Firefox uses the Web Audio API on page media.

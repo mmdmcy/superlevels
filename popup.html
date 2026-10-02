@@ -397,6 +397,30 @@
       color: #4caf50; font-size: 14px; flex-shrink: 0;
     }
     .unhook-feature.off .check { color: #555; }
+    .ambient-panel {
+      margin-top: 14px; padding: 12px; background: #16213e;
+      border-radius: 8px;
+    }
+    .ambient-head {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 13px; font-weight: 600; margin-bottom: 10px;
+    }
+    .ambient-sliders.off { opacity: 0.4; pointer-events: none; }
+    .ambient-row {
+      display: flex; align-items: center; gap: 10px;
+      font-size: 12px; color: #aaa; margin-bottom: 6px;
+    }
+    .ambient-row label { width: 76px; flex-shrink: 0; }
+    .ambient-row input[type="range"] { flex: 1; accent-color: #e94560; cursor: pointer; }
+    .ambient-row span {
+      min-width: 48px; text-align: right; color: #e0e0e0;
+      font-variant-numeric: tabular-nums;
+    }
+    .ambient-check {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 12px; color: #aaa; margin-top: 8px; cursor: pointer;
+    }
+    .ambient-check input { accent-color: #e94560; }
 
     /* ── JS Toggle ── */
     .js-big-toggle {
@@ -764,6 +788,34 @@
       <div class="xdim-note" style="margin-top:10px">
         Removes YouTube distractions.<br>
         Search still works — just no recommendations.
+      </div>
+
+      <div class="ambient-panel">
+        <div class="ambient-head">
+          <span>✨ Ambient light</span>
+          <label class="big-switch">
+            <input type="checkbox" id="ambientToggle" checked>
+            <span class="big-slider"></span>
+          </label>
+        </div>
+        <div class="ambient-sliders" id="ambientSliders">
+          <div class="ambient-row"><label for="ambientIntensity">Intensity</label><input type="range" id="ambientIntensity" data-key="intensity" min="0" max="100" step="5"><span data-unit="%"></span></div>
+          <div class="ambient-row"><label for="ambientBlur">Outer blur</label><input type="range" id="ambientBlur" data-key="blur" min="0" max="100" step="5"><span data-unit="%"></span></div>
+          <div class="ambient-row"><label for="ambientSpread">Spread</label><input type="range" id="ambientSpread" data-key="spread" min="0" max="100" step="5"><span data-unit="%"></span></div>
+          <div class="ambient-row"><label for="ambientEdge">Edge size</label><input type="range" id="ambientEdge" data-key="edge" min="2" max="50" step="1"><span data-unit="%"></span></div>
+          <div class="ambient-row"><label for="ambientDetail">Detail</label><input type="range" id="ambientDetail" data-key="detail" min="0" max="100" step="5"><span data-unit="%"></span></div>
+          <div class="ambient-row"><label for="ambientSaturation">Saturation</label><input type="range" id="ambientSaturation" data-key="saturation" min="0" max="200" step="10"><span data-unit="%"></span></div>
+          <div class="ambient-row"><label for="ambientBrightness">Brightness</label><input type="range" id="ambientBrightness" data-key="brightness" min="20" max="200" step="10"><span data-unit="%"></span></div>
+          <div class="ambient-row"><label for="ambientVideoSize">Video size</label><input type="range" id="ambientVideoSize" data-key="videoSize" min="50" max="100" step="5"><span data-unit="%"></span></div>
+          <div class="ambient-row"><label for="ambientFps">Framerate</label><input type="range" id="ambientFps" data-key="fps" min="5" max="60" step="5"><span data-unit=" fps"></span></div>
+          <label class="ambient-check"><input type="checkbox" id="ambientRemoveBars"> Remove black bars (glow fills them)</label>
+          <button class="volume-reset" id="ambientReset">Reset ambient light</button>
+        </div>
+        <div class="xdim-note">
+          Continues the video's edges around the player on watch pages.<br>
+          Edge size: how much border gets mirrored. Detail: how far it stays sharp.<br>
+          Everything runs locally; lower the framerate if playback stutters.
+        </div>
       </div>
     </div>
   </div>

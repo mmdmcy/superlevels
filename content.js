@@ -617,6 +617,549 @@
         }
       });
     })();
+
+    (() => {
+      // Ambient light: the frame's border strips are mirrored outward so the
+      // picture continues past the player. A lightly blurred "near" layer keeps
+      // that continuation crisp at the edges and fades into a heavily blurred
+      // "far" layer further out. Bars are detected on a small sample canvas
+      // and clipped off the video so the light shows through where they were.
+      const STYLE_ID = "sl-ambient-style";
+      const ROOT_ID = "sl-ambient";
+      const ACTIVE_CLASS = "sl-ambient";
+      const TOP_CLASS = "sl-ambient-top";
+      const DEFAULTS = {
+        enabled: true,
+        intensity: 80,
+        blur: 30,
+        spread: 45,
+        edge: 15,
+        detail: 60,
+        saturation: 120,
+        brightness: 100,
+        fps: 30,
+        videoSize: 100,
+        removeBars: true,
+      };
+
+      const AMBIENT_CSS = `
+        html.${ACTIVE_CLASS} body,
+        html.${ACTIVE_CLASS} ytd-app,
+        html.${ACTIVE_CLASS} ytd-app #content,
+        html.${ACTIVE_CLASS} ytd-page-manager,
+        html.${ACTIVE_CLASS} ytd-watch-flexy,
+        html.${ACTIVE_CLASS} ytd-watch-flexy #columns,
+        html.${ACTIVE_CLASS} #full-bleed-container,
+        html.${ACTIVE_CLASS} #player-full-bleed-container,
+        html.${ACTIVE_CLASS} #player-container-outer,
+        html.${ACTIVE_CLASS} #player-container-inner,
+        html.${ACTIVE_CLASS} #player-container,
+        html.${ACTIVE_CLASS} #ytd-player,
+        html.${ACTIVE_CLASS} #ytd-player #container,
+        html.${ACTIVE_CLASS} #movie_player,
+        html.${ACTIVE_CLASS} .html5-video-player,
+        html.${ACTIVE_CLASS} .html5-video-container {
+          background: transparent !important;
+        }
+        html.${ACTIVE_CLASS} #cinematics,
+        html.${ACTIVE_CLASS} #cinematics-container {
+          display: none !important;
+        }
+        html.${ACTIVE_CLASS}.${TOP_CLASS} ytd-masthead #background {
+          opacity: 0 !important;
+        }
+        #${ROOT_ID} {
+          position: absolute; left: 0; top: 0; width: 100%; height: 0;
+          overflow: hidden; z-index: -1; pointer-events: none;
+        }
+        #${ROOT_ID}.sl-ambient-fixed {
+          position: fixed; height: 100%;
+        }
+        #${ROOT_ID} .sl-ambient-glow {
+          position: absolute; opacity: 0; transition: opacity 1s ease;
+        }
+        #${ROOT_ID} canvas {
+          position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+        }
+      `;
+
+      let settings = { ...DEFAULTS };
+      let root = null;
+      let glow = null;
+      let near = null;
+      let nearCtx = null;
+      let far = null;
+      let farCtx = null;
+      let frameCtx = null;
+      let sampleCtx = null;
+      let geometry = null;
+      let video = null;
+      let resizeObserver = null;
+      let healthTimer = 0;
+      let frameHandle = 0;
+      let frameIsVideoCallback = false;
+      let lastDraw = 0;
+      let lastDetect = 0;
+      let bars = { top: 0, bottom: 0, left: 0, right: 0 };
+      let pendingBars = null;
+      let samplingBlocked = false;
+      let source = { x: 0, y: 0, w: 0, h: 0 };
+
+      function clamp(value, min, max, fallback) {
+        const n = Number(value);
+        return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+      }
+
+      function normalize(raw) {
+        const s = raw && typeof raw === "object" ? raw : {};
+        return {
+          enabled: s.enabled !== undefined ? !!s.enabled : DEFAULTS.enabled,
+          intensity: clamp(s.intensity, 0, 100, DEFAULTS.intensity),
+          blur: clamp(s.blur, 0, 100, DEFAULTS.blur),
+          spread: clamp(s.spread, 0, 100, DEFAULTS.spread),
+          edge: clamp(s.edge, 2, 50, DEFAULTS.edge),
+          detail: clamp(s.detail, 0, 100, DEFAULTS.detail),
+          saturation: clamp(s.saturation, 0, 200, DEFAULTS.saturation),
+          brightness: clamp(s.brightness, 20, 200, DEFAULTS.brightness),
+          fps: clamp(s.fps, 5, 60, DEFAULTS.fps),
+          videoSize: clamp(s.videoSize, 50, 100, DEFAULTS.videoSize),
+          removeBars: s.removeBars !== undefined ? !!s.removeBars : DEFAULTS.removeBars,
+        };
+      }
+
+      function isWatchPage() {
+        return location.pathname === "/watch";
+      }
+
+      function findVideo() {
+        return document.querySelector("#movie_player video.html5-main-video") ||
+          document.querySelector("#movie_player video");
+      }
+
+      function shouldRun() {
+        return settings.enabled && isWatchPage() && !!document.body;
+      }
+
+      function ensureStyle() {
+        if (document.getElementById(STYLE_ID)) return;
+        const style = document.createElement("style");
+        style.id = STYLE_ID;
+        style.textContent = AMBIENT_CSS;
+        (document.head || document.documentElement).appendChild(style);
+      }
+
+      function mount() {
+        ensureStyle();
+        if (!root) {
+          root = document.createElement("div");
+          root.id = ROOT_ID;
+          glow = document.createElement("div");
+          glow.className = "sl-ambient-glow";
+          far = document.createElement("canvas");
+          near = document.createElement("canvas");
+          farCtx = far.getContext("2d", { alpha: false });
+          nearCtx = near.getContext("2d", { alpha: false });
+          const frame = document.createElement("canvas");
+          frameCtx = frame.getContext("2d", { alpha: false });
+          glow.append(far, near);
+          root.appendChild(glow);
+        }
+        placeRoot();
+        document.documentElement.classList.add(ACTIVE_CLASS);
+        updateTopClass();
+        if (!healthTimer) healthTimer = setInterval(checkHealth, 1000);
+      }
+
+      function unmount() {
+        cancelFrame();
+        clearInterval(healthTimer);
+        healthTimer = 0;
+        detachVideo();
+        if (root) root.remove();
+        root = null;
+        glow = near = far = null;
+        nearCtx = farCtx = frameCtx = null;
+        geometry = null;
+        document.documentElement.classList.remove(ACTIVE_CLASS, TOP_CLASS);
+        const style = document.getElementById(STYLE_ID);
+        if (style) style.remove();
+      }
+
+      // The fullscreen element sits in the top layer, so the glow has to live
+      // inside it to stay visible.
+      function placeRoot() {
+        if (!root) return;
+        const parent = document.fullscreenElement || document.body;
+        root.classList.toggle("sl-ambient-fixed", !!document.fullscreenElement);
+        if (root.parentNode !== parent) parent.insertBefore(root, parent.firstChild);
+      }
+
+      function attachVideo(next) {
+        if (video === next) return;
+        detachVideo();
+        video = next;
+        if (!video) return;
+        for (const type of ["play", "seeked", "loadeddata", "pause", "resize"]) {
+          video.addEventListener(type, onVideoEvent);
+        }
+        resizeObserver = new ResizeObserver(() => layout());
+        resizeObserver.observe(video);
+        resetBars();
+        layout();
+        drawFrame(performance.now());
+        scheduleFrame();
+        requestAnimationFrame(() => {
+          if (glow) glow.style.opacity = String(settings.intensity / 100);
+        });
+      }
+
+      function detachVideo() {
+        if (!video) return;
+        cancelFrame();
+        for (const type of ["play", "seeked", "loadeddata", "pause", "resize"]) {
+          video.removeEventListener(type, onVideoEvent);
+        }
+        if (resizeObserver) resizeObserver.disconnect();
+        resizeObserver = null;
+        video.style.removeProperty("clip-path");
+        const container = video.closest(".html5-video-container");
+        if (container) container.style.removeProperty("transform");
+        video = null;
+        samplingBlocked = false;
+        if (glow) glow.style.opacity = "0";
+      }
+
+      function onVideoEvent(e) {
+        if (e.type === "resize" || e.type === "loadeddata") layout();
+        drawFrame(performance.now(), true);
+        if (e.type === "play") scheduleFrame();
+      }
+
+      function resetBars() {
+        bars = { top: 0, bottom: 0, left: 0, right: 0 };
+        pendingBars = null;
+        lastDetect = 0;
+      }
+
+      function scheduleFrame() {
+        if (frameHandle || !video || video.paused) return;
+        if (typeof video.requestVideoFrameCallback === "function") {
+          frameIsVideoCallback = true;
+          frameHandle = video.requestVideoFrameCallback(onFrame);
+        } else {
+          frameIsVideoCallback = false;
+          frameHandle = requestAnimationFrame(onFrame);
+        }
+      }
+
+      function cancelFrame() {
+        if (!frameHandle) return;
+        if (frameIsVideoCallback && video) video.cancelVideoFrameCallback(frameHandle);
+        else if (!frameIsVideoCallback) cancelAnimationFrame(frameHandle);
+        frameHandle = 0;
+      }
+
+      function onFrame(now) {
+        frameHandle = 0;
+        drawFrame(now);
+        scheduleFrame();
+      }
+
+      function drawFrame(now, force = false) {
+        if (!video || !frameCtx || !geometry || video.readyState < 2 || !video.videoWidth) return;
+        if (!force && now - lastDraw < 1000 / settings.fps - 2) return;
+        lastDraw = now;
+
+        if (settings.removeBars && !samplingBlocked && now - lastDetect > 800) {
+          lastDetect = now;
+          if (detectBars()) {
+            layout();
+            return;
+          }
+        }
+
+        if (!source.w || !source.h) return;
+        const { fw, fh, s } = geometry;
+        const frame = frameCtx.canvas;
+        frameCtx.drawImage(video, source.x, source.y, source.w, source.h, 0, 0, fw, fh);
+
+        nearCtx.drawImage(frame, s, s);
+        if (s > 0) {
+          const ex = Math.max(1, Math.round(fw * settings.edge / 100));
+          const ey = Math.max(1, Math.round(fh * settings.edge / 100));
+          // Each border strip is flipped so its outermost row touches the
+          // picture, then stretched across the spread: the image continues.
+          mirror(0, 0, fw, ey, s, 0, fw, s, false, true);
+          mirror(0, fh - ey, fw, ey, s, s + fh, fw, s, false, true);
+          mirror(0, 0, ex, fh, 0, s, s, fh, true, false);
+          mirror(fw - ex, 0, ex, fh, s + fw, s, s, fh, true, false);
+          mirror(0, 0, ex, ey, 0, 0, s, s, true, true);
+          mirror(fw - ex, 0, ex, ey, s + fw, 0, s, s, true, true);
+          mirror(0, fh - ey, ex, ey, 0, s + fh, s, s, true, true);
+          mirror(fw - ex, fh - ey, ex, ey, s + fw, s + fh, s, s, true, true);
+        }
+        farCtx.drawImage(near, 0, 0);
+      }
+
+      function mirror(sx, sy, sw, sh, dx, dy, dw, dh, flipX, flipY) {
+        nearCtx.save();
+        nearCtx.translate(dx + (flipX ? dw : 0), dy + (flipY ? dh : 0));
+        nearCtx.scale(flipX ? -1 : 1, flipY ? -1 : 1);
+        nearCtx.drawImage(frameCtx.canvas, sx, sy, sw, sh, 0, 0, dw, dh);
+        nearCtx.restore();
+      }
+
+      // Returns true when the detected bars changed.
+      function detectBars() {
+        const size = 128;
+        if (!sampleCtx) {
+          const sample = document.createElement("canvas");
+          sample.width = size;
+          sample.height = size;
+          sampleCtx = sample.getContext("2d", { willReadFrequently: true });
+        }
+
+        let data;
+        try {
+          sampleCtx.drawImage(video, 0, 0, size, size);
+          data = sampleCtx.getImageData(0, 0, size, size).data;
+        } catch {
+          samplingBlocked = true;
+          return false;
+        }
+
+        const isDark = (offset) =>
+          data[offset] * 0.299 + data[offset + 1] * 0.587 + data[offset + 2] * 0.114 < 24;
+        const rowDark = (y) => {
+          let bright = 0;
+          for (let x = 0; x < size; x++) if (!isDark((y * size + x) * 4)) bright++;
+          return bright <= size * 0.03;
+        };
+        const colDark = (x) => {
+          let bright = 0;
+          for (let y = 0; y < size; y++) if (!isDark((y * size + x) * 4)) bright++;
+          return bright <= size * 0.03;
+        };
+
+        const max = Math.floor(size * 0.3);
+        let top = 0;
+        while (top < max && rowDark(top)) top++;
+        let bottom = 0;
+        while (bottom < max && rowDark(size - 1 - bottom)) bottom++;
+        let left = 0;
+        while (left < max && colDark(left)) left++;
+        let right = 0;
+        while (right < max && colDark(size - 1 - right)) right++;
+
+        // A fully dark frame (fade to black) says nothing about the bars.
+        if (top >= max && bottom >= max) return false;
+
+        // Round up by one sample so no bar line peeks through.
+        const toFraction = (n) => (n ? Math.min(0.3, (n + 1) / size) : 0);
+        const next = {
+          top: toFraction(top),
+          bottom: toFraction(bottom),
+          left: toFraction(left),
+          right: toFraction(right),
+        };
+
+        // Shrink right away (picture appeared where we thought a bar was);
+        // grow only when two samples in a row agree, so dark scenes don't crop.
+        const merged = {};
+        let changed = false;
+        for (const side of ["top", "bottom", "left", "right"]) {
+          if (next[side] < bars[side]) {
+            merged[side] = next[side];
+          } else if (pendingBars && Math.abs(pendingBars[side] - next[side]) < 0.01) {
+            merged[side] = next[side];
+          } else {
+            merged[side] = bars[side];
+          }
+          if (merged[side] !== bars[side]) changed = true;
+        }
+        pendingBars = next;
+        bars = merged;
+        return changed;
+      }
+
+      function layout() {
+        if (!video || !glow || !root) return;
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const cw = video.clientWidth;
+        const ch = video.clientHeight;
+
+        const container = video.closest(".html5-video-container");
+        if (container) {
+          if (settings.videoSize < 100) {
+            container.style.setProperty("transform", `scale(${settings.videoSize / 100})`);
+            container.style.setProperty("transform-origin", "center center");
+          } else {
+            container.style.removeProperty("transform");
+          }
+        }
+
+        const rect = video.getBoundingClientRect();
+        if (!vw || !vh || !cw || !ch || rect.width < 2) {
+          glow.style.display = "none";
+          return;
+        }
+        glow.style.display = "";
+
+        const b = settings.removeBars ? bars : { top: 0, bottom: 0, left: 0, right: 0 };
+
+        // Picture area inside the element (object-fit: contain), local px.
+        const fit = Math.min(cw / vw, ch / vh);
+        const w = vw * fit;
+        const h = vh * fit;
+        const x = (cw - w) / 2 + b.left * w;
+        const y = (ch - h) / 2 + b.top * h;
+        const pw = w * (1 - b.left - b.right);
+        const ph = h * (1 - b.top - b.bottom);
+
+        if (b.top || b.bottom || b.left || b.right) {
+          video.style.setProperty(
+            "clip-path",
+            `inset(${y}px ${cw - x - pw}px ${ch - y - ph}px ${x}px)`
+          );
+        } else {
+          video.style.removeProperty("clip-path");
+        }
+
+        source = {
+          x: b.left * vw,
+          y: b.top * vh,
+          w: vw * (1 - b.left - b.right),
+          h: vh * (1 - b.top - b.bottom),
+        };
+        // Convert to page (or viewport, in fullscreen) coordinates.
+        const k = rect.width / cw;
+        const fixed = !!document.fullscreenElement;
+        const offsetX = fixed ? 0 : window.scrollX;
+        const offsetY = fixed ? 0 : window.scrollY;
+        const left = rect.left + x * k + offsetX;
+        const top = rect.top + y * k + offsetY;
+        const width = pw * k;
+        const height = ph * k;
+
+        // Canvas geometry: the picture at a fixed small width plus the spread
+        // on every side, all in canvas pixels.
+        const fw = 160;
+        const fh = Math.max(20, Math.min(320, Math.round(fw * source.h / source.w)));
+        const s = Math.round(fh * settings.spread / 100);
+        const key = `${fw}x${fh}+${s}`;
+        if (!geometry || geometry.key !== key) {
+          geometry = { key, fw, fh, s };
+          frameCtx.canvas.width = fw;
+          frameCtx.canvas.height = fh;
+          near.width = far.width = fw + 2 * s;
+          near.height = far.height = fh + 2 * s;
+        }
+
+        const kx = width / fw;
+        const ky = height / fh;
+        const sx = s * kx;
+        const sy = s * ky;
+        const boxW = width + 2 * sx;
+        const boxH = height + 2 * sy;
+
+        Object.assign(glow.style, {
+          left: `${left - sx}px`,
+          top: `${top - sy}px`,
+          width: `${boxW}px`,
+          height: `${boxH}px`,
+          opacity: String(settings.intensity / 100),
+        });
+
+        const pct = (value, total) => `${(100 * value / total).toFixed(2)}%`;
+        const colorFilter = `saturate(${settings.saturation}%) brightness(${settings.brightness}%)`;
+
+        // Near layer: barely blurred, so the mirrored picture reads as a
+        // continuation, fading out over `detail` of the spread.
+        const reachX = sx * settings.detail / 100;
+        const reachY = sy * settings.detail / 100;
+        const nearMask = [
+          `linear-gradient(to right, transparent ${pct(sx - reachX, boxW)}, #000 ${pct(sx - reachX * 0.2, boxW)}, #000 ${pct(sx + width + reachX * 0.2, boxW)}, transparent ${pct(sx + width + reachX, boxW)})`,
+          `linear-gradient(to bottom, transparent ${pct(sy - reachY, boxH)}, #000 ${pct(sy - reachY * 0.2, boxH)}, #000 ${pct(sy + height + reachY * 0.2, boxH)}, transparent ${pct(sy + height + reachY, boxH)})`,
+        ].join(", ");
+        Object.assign(near.style, {
+          display: settings.detail > 0 && s > 0 ? "" : "none",
+          filter: `blur(${(kx * 0.8).toFixed(1)}px) ${colorFilter}`,
+          maskImage: nearMask,
+          webkitMaskImage: nearMask,
+          maskComposite: "intersect",
+          webkitMaskComposite: "source-in",
+        });
+
+        // Far layer: heavy blur that carries the light to the outer edge.
+        const farMask = [
+          `linear-gradient(to right, transparent 0%, #000 ${pct(sx * 0.7, boxW)}, #000 ${pct(boxW - sx * 0.7, boxW)}, transparent 100%)`,
+          `linear-gradient(to bottom, transparent 0%, #000 ${pct(sy * 0.7, boxH)}, #000 ${pct(boxH - sy * 0.7, boxH)}, transparent 100%)`,
+        ].join(", ");
+        Object.assign(far.style, {
+          filter: `blur(${(height * settings.blur / 100 * 0.3).toFixed(1)}px) ${colorFilter}`,
+          maskImage: farMask,
+          webkitMaskImage: farMask,
+          maskComposite: "intersect",
+          webkitMaskComposite: "source-in",
+        });
+
+        if (!fixed) root.style.height = `${top + height + sy}px`;
+        else root.style.removeProperty("height");
+
+        drawFrame(performance.now(), true);
+      }
+
+      function updateTopClass() {
+        document.documentElement.classList.toggle(TOP_CLASS, !!root && window.scrollY < 40);
+      }
+
+      function checkHealth() {
+        if (!shouldRun()) {
+          unmount();
+          return;
+        }
+        placeRoot();
+        const next = findVideo();
+        if (next !== video) attachVideo(next);
+        else layout();
+      }
+
+      function sync() {
+        if (!shouldRun()) {
+          unmount();
+          return;
+        }
+        mount();
+        const next = findVideo();
+        if (next !== video) attachVideo(next);
+        else layout();
+      }
+
+      window.addEventListener("resize", () => layout(), { passive: true });
+      window.addEventListener("scroll", updateTopClass, { passive: true });
+      document.addEventListener("fullscreenchange", () => {
+        placeRoot();
+        requestAnimationFrame(() => layout());
+      });
+      document.addEventListener("yt-navigate-finish", () => {
+        resetBars();
+        sync();
+      });
+
+      chrome.storage.local.get(["ambient_settings"], (data) => {
+        settings = normalize(data.ambient_settings);
+        whenBodyReady(sync);
+      });
+
+      chrome.storage.onChanged.addListener((changes) => {
+        if (!changes.ambient_settings) return;
+        const prev = settings;
+        settings = normalize(changes.ambient_settings.newValue);
+        if (prev.removeBars !== settings.removeBars) resetBars();
+        sync();
+      });
+    })();
   }
 
   if (isX) {
