@@ -274,3 +274,32 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 cleanupDeprecatedPrivateData();
 chrome.runtime.onInstalled.addListener(cleanupDeprecatedPrivateData);
+
+// ═══════════════════════════════════
+//  Unpacked installs follow their files
+// ═══════════════════════════════════
+// Loaded unpacked from a git checkout, the extension reloads itself once when
+// its files on disk change (after a `git pull` or `lmice checkouts update`),
+// so no browser needs its extensions page opened. Store installs never do.
+const BUILD_FILES = ["manifest.json", "background.js", "content.js", "popup.html", "popup.js", "offscreen.js"];
+
+async function reloadWhenFilesChange() {
+  try {
+    const self = await chrome.management.getSelf();
+    if (self.installType !== "development") return;
+    const texts = await Promise.all(
+      BUILD_FILES.map((file) => fetch(chrome.runtime.getURL(file), { cache: "no-store" }).then((r) => r.text()))
+    );
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(texts.join("\u0000")));
+    const build = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    const { superlevelsBuild } = await chrome.storage.local.get("superlevelsBuild");
+    if (superlevelsBuild === build) return;
+    await chrome.storage.local.set({ superlevelsBuild: build });
+    // The first run only remembers the files; a later change reloads.
+    if (superlevelsBuild) chrome.runtime.reload();
+  } catch (_) {
+    // Not available (an older browser): nothing to do.
+  }
+}
+
+reloadWhenFilesChange();
