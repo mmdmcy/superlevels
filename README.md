@@ -17,7 +17,7 @@ This fork targets Firefox, Brave, Chromium, and Microsoft Edge. It intentionally
 
 - 🍪 Cookie Editor: view, edit, add, delete, and export cookies for the current site.
 - 🔀 Redirect Tracer: inspect redacted redirect chains for the active tab.
-- 🌙 Dark Mode: per-site or global color-inverting dark mode.
+- 🌙 Dark Mode: adaptive smart dark mode. Instead of naively inverting every color, it maps bright colors down into a capped dark range (nothing can end up blinding white), leaves pages that are already dark untouched, dims inverted black regions on mixed light/dark pages, and counter-filters images and video so they keep their natural colors. Per-site or global, with a "Force invert" strategy for stubborn pages.
 - ☀ Brightness: reduce any site's brightness from 100% down to 20% without enabling Dark Mode, saved per site.
 - 𝕏 X Theme: custom dim palettes for X/Twitter.
 - 𝕏 X Unhook: hide X/Twitter sidebar panels and Explore links.

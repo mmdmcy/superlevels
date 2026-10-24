@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "🚀 SuperLevels Privacy Fork",
-  "version": "2.5",
+  "version": "2.6",
   "description": "Privacy-hardened browser tools with per-site page dimming, volume boosting, dark mode, cookie editing, redirect tracing, focus tools, and picture-in-picture.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "cookies", "webRequest", "webNavigation", "contentSettings", "scripting", "activeTab", "tabCapture", "offscreen"],

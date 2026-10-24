@@ -3,6 +3,7 @@ normalizeExtensionApi(["tabs"], ["query", "sendMessage", "reload"]);
 normalizeExtensionApi(["cookies"], ["getAll", "remove", "set"]);
 normalizeExtensionApi(["runtime"], ["sendMessage"]);
 normalizeExtensionApi(["contentSettings", "javascript"], ["get", "set"]);
+normalizeExtensionApi(["scripting"], ["executeScript"]);
 
 function normalizeExtensionApi(path, methods) {
   if (typeof chrome === "undefined") return;
@@ -410,11 +411,16 @@ document.getElementById("btnRedirectCopy").addEventListener("click", async () =>
 const darkToggle = document.getElementById("darkToggle");
 const darkStatus = document.getElementById("darkStatus");
 const darkHostEl = document.getElementById("darkHost");
+const darkStrategyRow = document.getElementById("darkStrategy");
+const strategySmart = document.getElementById("strategySmart");
+const strategyForce = document.getElementById("strategyForce");
+const darkDetect = document.getElementById("darkDetect");
 const scopeSite = document.getElementById("scopeSite");
 const scopeGlobal = document.getElementById("scopeGlobal");
 
 let darkHost = "";
 let darkScope = "site"; // "site" or "global"
+let darkStrategy = "auto"; // "auto" adapts per page, "force" always inverts
 
 async function loadDarkMode() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -424,14 +430,22 @@ async function loadDarkMode() {
   darkHostEl.textContent = darkHost ? `Current site: ${darkHost}` : "";
 
   const siteKey = "darkmode_" + darkHost;
-  const data = await chrome.storage.local.get([siteKey, "darkmode_global"]);
+  const modeKey = "darkmode_mode_" + darkHost;
+  const data = await chrome.storage.local.get([siteKey, "darkmode_global", modeKey, "darkmode_mode_global"]);
 
   const siteState = data[siteKey];
   const globalState = data.darkmode_global || false;
   const enabled = siteState !== undefined ? siteState : globalState;
 
+  const siteMode = data[modeKey];
+  const globalMode = data.darkmode_mode_global;
+  darkStrategy = siteMode !== undefined ? siteMode : globalMode !== undefined ? globalMode : "auto";
+
   darkToggle.checked = enabled;
   updateDarkStatus(enabled);
+  updateDarkStrategy();
+  updateDarkStrategyVisibility();
+  queryDarkDetection();
 }
 
 function updateDarkStatus(on) {
@@ -439,9 +453,63 @@ function updateDarkStatus(on) {
   darkStatus.className = "status " + (on ? "on" : "off");
 }
 
+function updateDarkStrategy() {
+  strategySmart.classList.toggle("active", darkStrategy !== "force");
+  strategyForce.classList.toggle("active", darkStrategy === "force");
+}
+
+function updateDarkStrategyVisibility() {
+  darkStrategyRow.style.display = darkToggle.checked ? "" : "none";
+  if (!darkToggle.checked) darkDetect.textContent = "";
+}
+
+async function queryDarkDetection() {
+  darkDetect.textContent = "";
+  if (!darkToggle.checked || !darkHost) return;
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab) return;
+  let info = null;
+  try {
+    info = await chrome.tabs.sendMessage(tab.id, { type: "darkmode_query" });
+  } catch {
+    return;
+  }
+  if (!info) return;
+  if (info.strategy === "force") {
+    darkDetect.textContent = "Force invert: every page is inverted, however dark it already is.";
+  } else if (info.pageKind === "dark") {
+    darkDetect.textContent = "Smart: this page is already dark, so it was left untouched.";
+  } else if (info.pageKind === "mixed") {
+    darkDetect.textContent = "Smart: mixed page — inverted with extra-bright patches dimmed.";
+  } else {
+    darkDetect.textContent = "Smart: light page inverted; images and video keep their colors.";
+  }
+}
+
+// Tabs opened before the extension was loaded or reloaded have no live content
+// script, so their first message fails; inject the script and retry once.
+async function sendToContentScript(tabId, message) {
+  try {
+    await chrome.tabs.sendMessage(tabId, message);
+    return true;
+  } catch {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["content.js"],
+      });
+      await chrome.tabs.sendMessage(tabId, message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
 async function applyDark() {
   const enabled = darkToggle.checked;
   updateDarkStatus(enabled);
+  updateDarkStrategyVisibility();
 
   // Save preference
   if (darkScope === "global") {
@@ -453,24 +521,62 @@ async function applyDark() {
   // Send to active tab's content script
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
-    chrome.tabs.sendMessage(tab.id, {
+    await sendToContentScript(tab.id, {
       type: "darkmode_toggle",
       enabled,
-    }).catch(() => {});
+      mode: darkStrategy,
+    });
   }
+  queryDarkDetection();
 }
 
 darkToggle.addEventListener("change", applyDark);
+
+async function applyDarkStrategy() {
+  updateDarkStrategy();
+  if (!darkHost) return;
+  const key = darkScope === "global" ? "darkmode_mode_global" : "darkmode_mode_" + darkHost;
+  await chrome.storage.local.set({ [key]: darkStrategy });
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (tab) {
+    await sendToContentScript(tab.id, {
+      type: "darkmode_toggle",
+      enabled: darkToggle.checked,
+      mode: darkStrategy,
+    });
+  }
+  queryDarkDetection();
+}
+
+strategySmart.addEventListener("click", () => {
+  darkStrategy = "auto";
+  applyDarkStrategy();
+});
+
+strategyForce.addEventListener("click", () => {
+  darkStrategy = "force";
+  applyDarkStrategy();
+});
+
+async function refreshDarkStrategyForScope() {
+  if (!darkHost) return;
+  const key = darkScope === "global" ? "darkmode_mode_global" : "darkmode_mode_" + darkHost;
+  const data = await chrome.storage.local.get([key]);
+  darkStrategy = data[key] !== undefined ? data[key] : "auto";
+  updateDarkStrategy();
+}
 
 scopeSite.addEventListener("click", () => {
   darkScope = "site";
   scopeSite.classList.add("active");
   scopeGlobal.classList.remove("active");
+  refreshDarkStrategyForScope();
 });
 scopeGlobal.addEventListener("click", () => {
   darkScope = "global";
   scopeGlobal.classList.add("active");
   scopeSite.classList.remove("active");
+  refreshDarkStrategyForScope();
 });
 
 // ═══════════════════════════════════
@@ -523,16 +629,16 @@ async function applyPageDim(brightness) {
   updatePageDimLabel(brightness);
   await chrome.storage.local.set({ [pageDimStorageKey]: brightness });
 
-  try {
-    await chrome.tabs.sendMessage(pageDimTab.id, {
-      type: "page_dim_set",
-      brightness,
-    });
+  const delivered = await sendToContentScript(pageDimTab.id, {
+    type: "page_dim_set",
+    brightness,
+  });
+  if (delivered) {
     pageDimStatus.textContent = brightness === 100
       ? "Normal brightness restored for this site."
       : `This site will stay at ${brightness}% brightness.`;
     pageDimStatus.className = "volume-status ok";
-  } catch {
+  } else {
     pageDimStatus.textContent = "Reload this tab after updating the extension, then try again.";
     pageDimStatus.className = "volume-status err";
   }

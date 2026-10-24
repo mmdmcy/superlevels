@@ -132,60 +132,253 @@
 
   (() => {
     const STYLE_ID = "superlevels-darkmode";
+    const SVG_ID = "superlevels-darkmode-svg";
+    const SVG_NS = "http://www.w3.org/2000/svg";
+    const PAGE_FILTER_ID = "superlevels-dark-page";
+    const MEDIA_FILTER_ID = "superlevels-dark-media";
     const host = location.hostname;
     const darkStorageKey = "darkmode_" + host;
     const dimStorageKey = "page_dim_" + host;
     const globalKey = "darkmode_global";
+    const modeStorageKey = "darkmode_mode_" + host;
+    const globalModeKey = "darkmode_mode_global";
+
+    // The page filter inverts each channel linearly, like plain invert, but
+    // compresses the result into [lo, hi]: white backgrounds land near-black
+    // and former black regions top out at `hi` instead of blinding white.
+    // The media filter is the exact algebraic inverse of the page filter, so
+    // photos and videos keep their natural colors (only the extremes of the
+    // range are slightly crushed, which reads as a natural dark-mode look).
+    const DARK_LO = { r: 0.055, g: 0.058, b: 0.066 };
+    const HI_LIGHT = 0.85;
+    const HI_MIXED = 0.62;
+
     let darkEnabled = false;
     let dimBrightness = 100;
+    let strategy = "auto"; // "auto" adapts per page, "force" always inverts
+    let pageKind = "light"; // classification: "light" | "mixed" | "dark"
+    let classifyTimer = 0;
+    let classifyObserver = null;
 
-    function buildCSS() {
+    function ensureSvg() {
+      let svg = document.getElementById(SVG_ID);
+      if (!svg) {
+        svg = document.createElementNS(SVG_NS, "svg");
+        svg.id = SVG_ID;
+        svg.setAttribute("width", "0");
+        svg.setAttribute("height", "0");
+        svg.setAttribute("aria-hidden", "true");
+        svg.style.position = "absolute";
+        for (const id of [PAGE_FILTER_ID, MEDIA_FILTER_ID]) {
+          const filter = document.createElementNS(SVG_NS, "filter");
+          filter.id = id;
+          // Work in sRGB so the table endpoints below mean what they say.
+          filter.setAttribute("color-interpolation-filters", "sRGB");
+          const transfer = document.createElementNS(SVG_NS, "feComponentTransfer");
+          for (const channel of ["R", "G", "B"]) {
+            const func = document.createElementNS(SVG_NS, "feFunc" + channel);
+            func.setAttribute("type", "table");
+            transfer.appendChild(func);
+          }
+          filter.appendChild(transfer);
+          svg.appendChild(filter);
+        }
+        (document.head || document.documentElement).appendChild(svg);
+      }
+      updateSvgTables();
+    }
+
+    // feComponentTransfer maps input 0 to the first table value and input 1
+    // to the second, linearly in between. The media pair is the inverse of
+    // the page pair; its endpoints intentionally fall outside [0, 1] and the
+    // clamped output is what caps bright media instead of restoring it.
+    function updateSvgTables() {
+      const svg = document.getElementById(SVG_ID);
+      if (!svg) return;
+      const hi = strategy === "auto" && pageKind === "mixed" ? HI_MIXED : HI_LIGHT;
+      const channels = ["r", "g", "b"];
+      for (const filter of svg.querySelectorAll("filter")) {
+        const isPage = filter.id === PAGE_FILTER_ID;
+        const transfer = filter.querySelector("feComponentTransfer");
+        [...transfer.children].forEach((func, i) => {
+          const lo = DARK_LO[channels[i]];
+          func.setAttribute(
+            "tableValues",
+            isPage
+              ? `${hi.toFixed(4)} ${lo.toFixed(4)}`
+              : `${(hi / (hi - lo)).toFixed(4)} ${((hi - 1) / (hi - lo)).toFixed(4)}`
+          );
+        });
+      }
+    }
+
+    function buildCSS(inverting) {
       const b = dimBrightness / 100;
-      return `
+      let css = `
         html.superlevels-visual-filter {
-          filter: ${darkEnabled ? "invert(1) hue-rotate(180deg) " : ""}brightness(${b}) !important;
-        }
-        html.superlevels-dark {
-          background: #fff !important;
-        }
-        html.superlevels-dark img,
-        html.superlevels-dark video,
-        html.superlevels-dark canvas,
-        html.superlevels-dark svg image,
-        html.superlevels-dark picture,
-        html.superlevels-dark [style*="background-image"],
-        html.superlevels-dark iframe {
-          filter: invert(1) hue-rotate(180deg) !important;
-        }
-        html.superlevels-dark input,
-        html.superlevels-dark textarea,
-        html.superlevels-dark select {
-          background-color: inherit !important;
-          color: inherit !important;
-        }
-      `;
+          filter: ${inverting ? `url(#${PAGE_FILTER_ID}) hue-rotate(180deg) ` : ""}brightness(${b}) !important;
+        }`;
+      if (inverting) {
+        // The fallback surface is our own fixed underlay rather than an
+        // overridden body background: a root-element background would
+        // propagate to the canvas outside the html filter (unfiltered white
+        // below short bodies), and forcing body's color would both flatten
+        // site themes and feed the classifier a fake white page.
+        css += `
+          html.superlevels-dark #superlevels-dark-underlay {
+            position: fixed;
+            inset: 0;
+            z-index: -2147483647;
+            background: #fff;
+            pointer-events: none;
+          }
+          html.superlevels-dark img,
+          html.superlevels-dark video,
+          html.superlevels-dark canvas,
+          html.superlevels-dark svg image,
+          html.superlevels-dark picture,
+          html.superlevels-dark [style*="background-image"],
+          html.superlevels-dark iframe {
+            filter: hue-rotate(180deg) url(#${MEDIA_FILTER_ID}) !important;
+          }
+          html.superlevels-dark input,
+          html.superlevels-dark textarea,
+          html.superlevels-dark select {
+            background-color: inherit !important;
+            color: inherit !important;
+          }`;
+      }
+      return css;
+    }
+
+    function ensureUnderlay() {
+      let underlay = document.getElementById("superlevels-dark-underlay");
+      if (!underlay) {
+        underlay = document.createElement("div");
+        underlay.id = "superlevels-dark-underlay";
+        (document.body || document.documentElement).appendChild(underlay);
+      }
     }
 
     function renderVisualFilter() {
-      let style = document.getElementById(STYLE_ID);
+      const inverting = darkEnabled && (strategy === "force" || pageKind !== "dark");
       const active = darkEnabled || dimBrightness < 100;
       document.documentElement.classList.toggle("superlevels-dark", darkEnabled);
       document.documentElement.classList.toggle("superlevels-visual-filter", active);
 
+      let style = document.getElementById(STYLE_ID);
       if (active) {
+        if (inverting) {
+          ensureSvg();
+          ensureUnderlay();
+        } else {
+          document.getElementById(SVG_ID)?.remove();
+          document.getElementById("superlevels-dark-underlay")?.remove();
+        }
         if (!style) {
           style = document.createElement("style");
           style.id = STYLE_ID;
           (document.head || document.documentElement).appendChild(style);
         }
-        style.textContent = buildCSS();
+        style.textContent = buildCSS(inverting);
       } else {
+        document.getElementById(SVG_ID)?.remove();
+        document.getElementById("superlevels-dark-underlay")?.remove();
         if (style) style.remove();
+      }
+      syncClassifier();
+    }
+
+    function parseRgbColor(value) {
+      if (typeof value !== "string" || !value.startsWith("rgb")) return null;
+      const parts = value.slice(value.indexOf("(") + 1, -1).split(/[,\s/]+/).filter(Boolean);
+      if (parts.length < 3) return null;
+      const rgb = parts.slice(0, 3).map(Number);
+      if (rgb.some((n) => !Number.isFinite(n))) return null;
+      const alpha = parts.length > 3 ? Number(parts[3]) : 1;
+      return [rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, Number.isFinite(alpha) ? alpha : 1];
+    }
+
+    // Measure the actually-painted background on a coarse grid: at each
+    // sample point the topmost element with an opaque background is the
+    // surface the user sees. Pages vote dark when dark surfaces dominate;
+    // a large dark minority (a light site with a big dark region, say)
+    // counts as mixed so its inverted blacks get a tighter brightness cap.
+    let canvasLuminance = null;
+
+    function luminanceOf(el) {
+      const bg = parseRgbColor(getComputedStyle(el).backgroundColor);
+      if (!bg || bg[3] < 0.9) return null;
+      return 0.299 * bg[0] + 0.587 * bg[1] + 0.114 * bg[2];
+    }
+
+    function surfaceLuminanceAt(x, y) {
+      for (const el of document.elementsFromPoint(x, y)) {
+        // Our own fallback underlay paints white; it is not the site's choice.
+        if (el.id === "superlevels-dark-underlay") continue;
+        const lum = luminanceOf(el);
+        if (lum === null) continue;
+        return lum;
+      }
+      // A short body's background propagates to the canvas, so points past
+      // the body box still paint the body (or html) color.
+      return canvasLuminance;
+    }
+
+    function classifyPage() {
+      if (!document.body) return "light";
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      if (!w || !h) return "light";
+      canvasLuminance = luminanceOf(document.documentElement);
+      if (canvasLuminance === null) canvasLuminance = luminanceOf(document.body);
+      const step = Math.max(24, Math.round(Math.min(w, h) / 24));
+      let light = 0;
+      let dark = 0;
+      for (let y = step / 2; y < h; y += step) {
+        for (let x = step / 2; x < w; x += step) {
+          const lum = surfaceLuminanceAt(x, y);
+          if (lum === null) continue;
+          if (lum < 0.4) dark++;
+          else light++;
+        }
+      }
+      const total = light + dark;
+      if (!total) return "light";
+      const darkShare = dark / total;
+      if (darkShare >= 0.5) return "dark";
+      return darkShare >= 0.2 ? "mixed" : "light";
+    }
+
+    function scheduleClassify() {
+      if (classifyTimer) return;
+      classifyTimer = setTimeout(() => {
+        classifyTimer = 0;
+        if (!darkEnabled || strategy !== "auto") return;
+        const prev = pageKind;
+        pageKind = classifyPage();
+        if (pageKind !== prev) renderVisualFilter();
+      }, 1200);
+    }
+
+    function syncClassifier() {
+      const wanted = darkEnabled && strategy === "auto" && !!document.body;
+      if (wanted && !classifyObserver) {
+        classifyObserver = new MutationObserver(scheduleClassify);
+        classifyObserver.observe(document.documentElement, { childList: true, subtree: true });
+        scheduleClassify();
+      } else if (!wanted && classifyObserver) {
+        classifyObserver.disconnect();
+        classifyObserver = null;
+        clearTimeout(classifyTimer);
+        classifyTimer = 0;
       }
     }
 
-    function applyDarkMode(enabled) {
+    function applyDarkMode(enabled, nextStrategy) {
       darkEnabled = enabled;
+      if (nextStrategy === "auto" || nextStrategy === "force") strategy = nextStrategy;
+      if (enabled && strategy === "auto") pageKind = classifyPage();
       renderVisualFilter();
     }
 
@@ -194,23 +387,59 @@
       renderVisualFilter();
     }
 
-    chrome.storage.local.get([darkStorageKey, dimStorageKey, globalKey], (data) => {
-      const siteState = data[darkStorageKey];
-      const globalState = data[globalKey];
-      darkEnabled = siteState !== undefined ? siteState : (globalState || false);
-      dimBrightness = Math.max(20, Math.min(100, Number(data[dimStorageKey]) || 100));
-      renderVisualFilter();
+    function syncFromStorage() {
+      chrome.storage.local.get(
+        [darkStorageKey, dimStorageKey, globalKey, modeStorageKey, globalModeKey],
+        (data) => {
+          const siteState = data[darkStorageKey];
+          const globalState = data[globalKey];
+          darkEnabled = siteState !== undefined ? siteState : (globalState || false);
+          dimBrightness = Math.max(20, Math.min(100, Number(data[dimStorageKey]) || 100));
+          const siteMode = data[modeStorageKey];
+          const globalMode = data[globalModeKey];
+          strategy = siteMode !== undefined ? siteMode
+            : globalMode !== undefined ? globalMode
+            : "auto";
+          if (darkEnabled && strategy === "auto") pageKind = classifyPage();
+          renderVisualFilter();
+        }
+      );
+    }
+
+    syncFromStorage();
+
+    // Once the body exists, the classification can see real backgrounds;
+    // before that it runs on the "light" default, like the old behavior.
+    whenBodyReady(() => {
+      if (darkEnabled && strategy === "auto") {
+        pageKind = classifyPage();
+        renderVisualFilter();
+      }
+    });
+
+    // Keep following preference changes after load, so every open tab picks
+    // up toggles — not just the active one the popup messages directly.
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      // `key in changes`, not truthiness: a change's new value can be false
+      // (turning dark mode off) and must still trigger a re-sync.
+      const watched = [darkStorageKey, dimStorageKey, globalKey, modeStorageKey, globalModeKey];
+      if (!watched.some((key) => key in changes)) return;
+      syncFromStorage();
     });
 
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === "darkmode_toggle") {
-        applyDarkMode(msg.enabled);
+        applyDarkMode(msg.enabled, msg.mode);
         sendResponse({ ok: true });
       }
       if (msg.type === "darkmode_query") {
         sendResponse({
           active: darkEnabled,
           host,
+          strategy,
+          pageKind,
+          inverting: darkEnabled && (strategy === "force" || pageKind !== "dark"),
         });
       }
       if (msg.type === "page_dim_set") {
