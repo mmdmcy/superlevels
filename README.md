@@ -17,7 +17,7 @@ This fork targets Firefox, Brave, Chromium, and Microsoft Edge. It intentionally
 
 - 🍪 Cookie Editor: view, edit, add, delete, and export cookies for the current site.
 - 🔀 Redirect Tracer: inspect redacted redirect chains for the active tab.
-- 🌙 Dark Mode: adaptive smart dark mode. Instead of naively inverting every color, it maps bright colors down into a capped dark range (nothing can end up blinding white), leaves pages that are already dark untouched, dims inverted black regions on mixed light/dark pages, and counter-filters images and video so they keep their natural colors. Per-site or global, with a "Force invert" strategy for stubborn pages.
+- 🌙 Dark Mode: on by default, powered by a zero-dependency dynamic dark theme engine (`darkmode/`). Activates a site's native `@media (prefers-color-scheme: dark)` theme when verified readable, leaves already-dark pages (including CSS Color 4 `oklch()`, `color-scheme: dark`, dark gradients, and dark Shadow DOM) untouched, and transforms light and mixed pages in OKLCH with APCA/WCAG contrast floors while preserving dark navbars, code blocks, brand buttons, `position: fixed` layouts, and iframes. Classifies images, canvases, and inline SVGs so already-dark images, photos, product shots, and QR codes stay intact while dark-on-transparent logos and white-background line diagrams darken cleanly. Per-site or global overrides, with a Force invert fallback.
 - ☀ Brightness: reduce any site's brightness from 100% down to 20% without enabling Dark Mode, saved per site.
 - 𝕏 X Theme: custom dim palettes for X/Twitter.
 - 𝕏 X Unhook: hide X/Twitter sidebar panels and Explore links.
@@ -56,10 +56,19 @@ After loading the extension, reload any already-open media tab before using Volu
 
 On Brave Origin/Chromium 116 or newer, Volume Booster uses `tabCapture` and an offscreen audio graph. Captured tab audio is connected back to the default output so playback continues after the popup closes. Setting the slider to 100% stops capture and restores normal tab playback.
 
+## Testing
+
+Run the zero-dependency unit test suite with Node 20+:
+
+```sh
+node --test tests/*.test.mjs
+```
+
 ## Audit Notes
 
 - No analytics, tracking, or network phone-home.
-- Settings stay local in `chrome.storage.local`.
+- Settings stay local in `chrome.storage.local`; dark mode never caches visited hostnames on disk.
+- Cross-origin stylesheet and image analysis runs in the background worker with `credentials: "omit"`, `referrerPolicy: "no-referrer"`, size caps, and private-network SSRF checks.
 - Redirect tracing strips usernames, passwords, hashes, and query-string values before display/copy.
 - Source is intentionally small enough to review directly.
 

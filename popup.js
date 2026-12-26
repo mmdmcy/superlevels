@@ -424,7 +424,12 @@ let darkStrategy = "auto"; // "auto" adapts per page, "force" always inverts
 
 async function loadDarkMode() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.url) return;
+  if (!tab || !tab.url || !/^https?:/i.test(tab.url)) {
+    darkHost = "";
+    darkHostEl.textContent = "This page cannot be modified";
+    darkDetect.textContent = "Open a normal website to configure Dark Mode.";
+    return;
+  }
 
   try { darkHost = new URL(tab.url).hostname; } catch { darkHost = ""; }
   darkHostEl.textContent = darkHost ? `Current site: ${darkHost}` : "";
@@ -434,12 +439,16 @@ async function loadDarkMode() {
   const data = await chrome.storage.local.get([siteKey, "darkmode_global", modeKey, "darkmode_mode_global"]);
 
   const siteState = data[siteKey];
-  const globalState = data.darkmode_global || false;
-  const enabled = siteState !== undefined ? siteState : globalState;
+  const globalState = data.darkmode_global !== undefined ? Boolean(data.darkmode_global) : true;
+  const enabled = darkScope === "global"
+    ? globalState
+    : (siteState !== undefined ? Boolean(siteState) : globalState);
 
   const siteMode = data[modeKey];
   const globalMode = data.darkmode_mode_global;
-  darkStrategy = siteMode !== undefined ? siteMode : globalMode !== undefined ? globalMode : "auto";
+  darkStrategy = darkScope === "global"
+    ? (globalMode !== undefined ? globalMode : "auto")
+    : (siteMode !== undefined ? siteMode : globalMode !== undefined ? globalMode : "auto");
 
   darkToggle.checked = enabled;
   updateDarkStatus(enabled);
@@ -476,24 +485,42 @@ async function queryDarkDetection() {
   }
   if (!info) return;
   if (info.strategy === "force") {
-    darkDetect.textContent = "Force invert: every page is inverted, however dark it already is.";
+    darkDetect.textContent = "Force invert: SVG filter applied to every page.";
+  } else if (info.modeApplied === "native-dark") {
+    darkDetect.textContent = "Smart: activated this site's native dark theme.";
+  } else if (info.modeApplied === "builtin") {
+    darkDetect.textContent = "Smart: built-in dark theme is already active.";
+  } else if (info.modeApplied === "dark-islands") {
+    darkDetect.textContent = "Smart: already dark — tamed bright embedded cards.";
   } else if (info.pageKind === "dark") {
-    darkDetect.textContent = "Smart: this page is already dark, so it was left untouched.";
+    darkDetect.textContent = "Smart: already dark — left untouched.";
   } else if (info.pageKind === "mixed") {
-    darkDetect.textContent = "Smart: mixed page — inverted with extra-bright patches dimmed.";
+    darkDetect.textContent = "Smart: darkened light sections; dark sections & media preserved.";
   } else {
-    darkDetect.textContent = "Smart: light page inverted; images and video keep their colors.";
+    darkDetect.textContent = "Smart: dynamic dark theme; photos & dark images preserved.";
   }
 }
 
+const DARKMODE_SCRIPT_FILES = [
+  "darkmode/color.js",
+  "darkmode/detect.js",
+  "darkmode/media.js",
+  "darkmode/css-engine.js",
+  "darkmode/engine.js",
+];
+
 // Tabs opened before the extension was loaded or reloaded have no live content
-// script, so their first message fails; inject the script and retry once.
+// script, so their first message fails; inject the scripts and retry once.
 async function sendToContentScript(tabId, message) {
   try {
     await chrome.tabs.sendMessage(tabId, message);
     return true;
   } catch {
     try {
+      await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        files: DARKMODE_SCRIPT_FILES,
+      });
       await chrome.scripting.executeScript({
         target: { tabId },
         files: ["content.js"],
@@ -514,6 +541,9 @@ async function applyDark() {
   // Save preference
   if (darkScope === "global") {
     await chrome.storage.local.set({ darkmode_global: enabled });
+    if (darkHost) {
+      await chrome.storage.local.remove("darkmode_" + darkHost);
+    }
   } else {
     const siteKey = "darkmode_" + darkHost;
     await chrome.storage.local.set({ [siteKey]: enabled });
@@ -535,8 +565,13 @@ darkToggle.addEventListener("change", applyDark);
 async function applyDarkStrategy() {
   updateDarkStrategy();
   if (!darkHost) return;
-  const key = darkScope === "global" ? "darkmode_mode_global" : "darkmode_mode_" + darkHost;
-  await chrome.storage.local.set({ [key]: darkStrategy });
+  if (darkScope === "global") {
+    await chrome.storage.local.set({ darkmode_mode_global: darkStrategy });
+    await chrome.storage.local.remove("darkmode_mode_" + darkHost);
+  } else {
+    const key = "darkmode_mode_" + darkHost;
+    await chrome.storage.local.set({ [key]: darkStrategy });
+  }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
     await sendToContentScript(tab.id, {
@@ -558,25 +593,38 @@ strategyForce.addEventListener("click", () => {
   applyDarkStrategy();
 });
 
-async function refreshDarkStrategyForScope() {
+async function refreshDarkScopeState() {
   if (!darkHost) return;
-  const key = darkScope === "global" ? "darkmode_mode_global" : "darkmode_mode_" + darkHost;
-  const data = await chrome.storage.local.get([key]);
-  darkStrategy = data[key] !== undefined ? data[key] : "auto";
+  const siteKey = "darkmode_" + darkHost;
+  const modeKey = "darkmode_mode_" + darkHost;
+  const data = await chrome.storage.local.get([siteKey, "darkmode_global", modeKey, "darkmode_mode_global"]);
+  const globalState = data.darkmode_global !== undefined ? Boolean(data.darkmode_global) : true;
+  const enabled = darkScope === "global"
+    ? globalState
+    : (data[siteKey] !== undefined ? Boolean(data[siteKey]) : globalState);
+  darkToggle.checked = enabled;
+  updateDarkStatus(enabled);
+  updateDarkStrategyVisibility();
+
+  const globalMode = data.darkmode_mode_global;
+  darkStrategy = darkScope === "global"
+    ? (globalMode !== undefined ? globalMode : "auto")
+    : (data[modeKey] !== undefined ? data[modeKey] : globalMode !== undefined ? globalMode : "auto");
   updateDarkStrategy();
+  queryDarkDetection();
 }
 
 scopeSite.addEventListener("click", () => {
   darkScope = "site";
   scopeSite.classList.add("active");
   scopeGlobal.classList.remove("active");
-  refreshDarkStrategyForScope();
+  refreshDarkScopeState();
 });
 scopeGlobal.addEventListener("click", () => {
   darkScope = "global";
   scopeGlobal.classList.add("active");
   scopeSite.classList.remove("active");
-  refreshDarkStrategyForScope();
+  refreshDarkScopeState();
 });
 
 // ═══════════════════════════════════

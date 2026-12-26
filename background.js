@@ -1,3 +1,9 @@
+if (typeof importScripts === "function" && !globalThis.__SuperLevelsDark?.media) {
+  try {
+    importScripts("darkmode/media.js");
+  } catch {}
+}
+
 normalizeExtensionApi(["scripting"], ["executeScript"]);
 normalizeExtensionApi(["storage", "local"], ["remove"]);
 
@@ -136,6 +142,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           video = videos.reduce((a, b) =>
             (b.videoWidth * b.videoHeight) > (a.videoWidth * a.videoHeight) ? b : a
           );
+        }
+        if (typeof video.requestPictureInPicture !== "function") {
+          return { error: "Picture-in-Picture is not supported by this browser" };
         }
         return video.requestPictureInPicture()
           .then(() => ({ action: "entered" }))
@@ -276,12 +285,286 @@ cleanupDeprecatedPrivateData();
 chrome.runtime.onInstalled.addListener(cleanupDeprecatedPrivateData);
 
 // ═══════════════════════════════════
+//  Dark Mode CORS CSS & Image Analyzer
+// ═══════════════════════════════════
+const DM_CSS_CACHE = new Map();
+const DM_CSS_CACHE_MAX = 120;
+const DM_IMG_CACHE = new Map();
+const DM_IMG_CACHE_MAX = 500;
+const DM_CSS_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
+const DM_IMG_MAX_BYTES = 8 * 1024 * 1024; // 8 MB
+
+function dmCacheGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const val = map.get(key);
+  map.delete(key);
+  map.set(key, val);
+  return val;
+}
+
+function dmCacheSet(map, key, val, max) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  if (map.size > max) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  return (
+    h === "localhost" ||
+    h === "127.0.0.1" ||
+    h === "::1" ||
+    h === "[::1]" ||
+    h.endsWith(".localhost")
+  );
+}
+
+function isPrivateOrLocalHost(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (isLoopbackHost(h)) return true;
+  if (h.endsWith(".local") || h.endsWith(".internal")) return true;
+  // Block single-integer / hex / octal IPv4 obfuscations (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
+  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(h)) return true;
+  if (/^\d{1,3}(\.\d{1,3}){1,3}$/.test(h)) {
+    const parts = h.split(".");
+    if (parts.some((p) => p.length > 1 && p.startsWith("0"))) return true;
+    const [a, b] = parts.map(Number);
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  // IPv6 loopback, unspecified, IPv4-mapped (::ffff:...), ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+  if (h.includes(":")) {
+    if (h === "::" || h === "::1" || /^0+(?::0+)*:[01]$/.test(h)) return true;
+    if (h.includes("::ffff:") || /^0*:0*:0*:0*:0*:ffff:/i.test(h)) return true;
+    if (/^(?:fc|fd|ff)[0-9a-f]{2}:/i.test(h)) return true;
+    if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+  }
+  return false;
+}
+
+function isAllowedDarkmodeFetchUrl(rawUrl, pageOrigin) {
+  let target;
+  try {
+    target = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (target.protocol !== "http:" && target.protocol !== "https:") return false;
+  if (isPrivateOrLocalHost(target.hostname)) {
+    // Allow loopback/private fetches only when the requesting page itself is loopback/private
+    // (supports local dev servers and automated tests without exposing LAN to public pages).
+    let pageHost = "";
+    try {
+      pageHost = new URL(pageOrigin || "").hostname;
+    } catch {
+      return false;
+    }
+    if (isLoopbackHost(target.hostname) && isLoopbackHost(pageHost)) return true;
+    if (target.hostname === pageHost) return true;
+    return false;
+  }
+  return true;
+}
+
+async function fetchBoundedBytes(url, maxBytes, incognito, pageOrigin) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    let currentUrl = url;
+    let resp = null;
+    for (let hop = 0; hop < 4; hop++) {
+      resp = await fetch(currentUrl, {
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        cache: incognito ? "no-store" : "force-cache",
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get("location");
+        if (!loc) return { ok: false, status: resp.status };
+        const nextUrl = new URL(loc, currentUrl).toString();
+        if (!isAllowedDarkmodeFetchUrl(nextUrl, pageOrigin)) {
+          return { ok: false, error: "blocked-redirect" };
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      break;
+    }
+    if (!resp || !resp.ok) return { ok: false, status: resp?.status || 0 };
+    const contentLength = Number(resp.headers.get("content-length") || 0);
+    if (contentLength > maxBytes) return { ok: false, error: "too-large" };
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > maxBytes) return { ok: false, error: "too-large" };
+    return { ok: true, buffer: buf, contentType };
+  } catch (err) {
+    return { ok: false, error: err?.message || "fetch-failed" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function handleDarkmodeFetchCss(msg, sender) {
+  const url = String(msg.url || "");
+  const pageOrigin = sender?.tab?.url || msg.pageOrigin || "";
+  if (!isAllowedDarkmodeFetchUrl(url, pageOrigin)) {
+    return { ok: false, error: "blocked-url" };
+  }
+  const incognito = Boolean(sender?.tab?.incognito);
+  if (!incognito) {
+    const cached = dmCacheGet(DM_CSS_CACHE, url);
+    if (cached !== undefined) return { ok: true, css: cached, cached: true };
+  }
+  const res = await fetchBoundedBytes(url, DM_CSS_MAX_BYTES, incognito, pageOrigin);
+  if (!res.ok) return res;
+  const css = new TextDecoder("utf-8", { fatal: false }).decode(res.buffer);
+  if (!incognito) dmCacheSet(DM_CSS_CACHE, url, css, DM_CSS_CACHE_MAX);
+  return { ok: true, css };
+}
+
+async function handleDarkmodeAnalyzeImage(msg, sender) {
+  const media = globalThis.__SuperLevelsDark?.media;
+  if (!media) return { ok: false, error: "media-unavailable" };
+
+  const url = String(msg.url || "");
+  const pageOrigin = sender?.tab?.url || msg.pageOrigin || "";
+  if (!isAllowedDarkmodeFetchUrl(url, pageOrigin)) {
+    return { ok: false, error: "blocked-url" };
+  }
+  const incognito = Boolean(sender?.tab?.incognito);
+  if (!incognito) {
+    const cached = dmCacheGet(DM_IMG_CACHE, url);
+    if (cached !== undefined) return { ok: true, ...cached, cached: true };
+  }
+
+  const res = await fetchBoundedBytes(url, DM_IMG_MAX_BYTES, incognito, pageOrigin);
+  if (!res.ok) return res;
+
+  // SVG assets: classify directly from XML markup without OffscreenCanvas raster quirks
+  if (
+    res.contentType.includes("image/svg") ||
+    /\.svg(?:$|[?#])/i.test(url)
+  ) {
+    const svgText = new TextDecoder("utf-8", { fatal: false }).decode(res.buffer);
+    const result = media.classifySvgMarkup(svgText);
+    const out = { action: result.action, reason: result.reason };
+    if (!incognito) dmCacheSet(DM_IMG_CACHE, url, out, DM_IMG_CACHE_MAX);
+    return { ok: true, ...out };
+  }
+
+  if (typeof createImageBitmap !== "function" || typeof OffscreenCanvas !== "function") {
+    return { ok: false, error: "offscreen-unavailable" };
+  }
+
+  let bitmap = null;
+  try {
+    const blob = new Blob([res.buffer], { type: res.contentType || "image/png" });
+    bitmap = await createImageBitmap(blob);
+    const natW = bitmap.width;
+    const natH = bitmap.height;
+    if (natW <= 2 || natH <= 2) {
+      const out = { action: "none", reason: "degenerate" };
+      if (!incognito) dmCacheSet(DM_IMG_CACHE, url, out, DM_IMG_CACHE_MAX);
+      return { ok: true, ...out };
+    }
+
+    const scale = Math.min(1, media.SAMPLE_MAX / Math.max(natW, natH));
+    const sw = Math.max(1, Math.round(natW * scale));
+    const sh = Math.max(1, Math.round(natH * scale));
+    const canvas = new OffscreenCanvas(sw, sh);
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.clearRect(0, 0, sw, sh);
+    ctx.drawImage(bitmap, 0, 0, sw, sh);
+    const imgData = ctx.getImageData(0, 0, sw, sh);
+
+    const hints = {
+      ...(msg.hints || {}),
+      naturalWidth: natW,
+      naturalHeight: natH,
+      src: url,
+    };
+
+    let classified = media.classifyPixels(imgData.data, sw, sh, hints);
+
+    // Conditional 128px QR finder verification on square-ish monochrome bimodal candidates
+    const aspect = natW / natH;
+    if (
+      classified.action === "invert-diagram" &&
+      aspect >= 0.75 &&
+      aspect <= 1.33 &&
+      !classified.features.isColorful &&
+      classified.features.bimodalScore >= 0.85 &&
+      Math.max(natW, natH) >= 48
+    ) {
+      const qrSize = Math.min(media.QR_SAMPLE, Math.max(natW, natH));
+      const qrW = Math.max(21, Math.round(natW * (qrSize / Math.max(natW, natH))));
+      const qrH = Math.max(21, Math.round(natH * (qrSize / Math.max(natW, natH))));
+      const qrCanvas = new OffscreenCanvas(qrW, qrH);
+      const qrCtx = qrCanvas.getContext("2d", { willReadFrequently: true });
+      qrCtx.imageSmoothingEnabled = false;
+      qrCtx.drawImage(bitmap, 0, 0, qrW, qrH);
+      const qrData = qrCtx.getImageData(0, 0, qrW, qrH);
+      if (media.detectQrFinderPattern(qrData.data, qrW, qrH)) {
+        classified = { action: "qr-preserve", reason: "qr-finder-pattern" };
+      }
+    }
+
+    const out = { action: classified.action, reason: classified.reason };
+    if (!incognito) dmCacheSet(DM_IMG_CACHE, url, out, DM_IMG_CACHE_MAX);
+    return { ok: true, ...out };
+  } catch (err) {
+    return { ok: false, error: err?.message || "decode-failed" };
+  } finally {
+    try {
+      bitmap?.close();
+    } catch {}
+  }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === "darkmode_fetch_css") {
+    handleDarkmodeFetchCss(msg, sender)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "error" }));
+    return true;
+  }
+  if (msg.type === "darkmode_analyze_image") {
+    handleDarkmodeAnalyzeImage(msg, sender)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || "error" }));
+    return true;
+  }
+  return undefined;
+});
+
+// ═══════════════════════════════════
 //  Unpacked installs follow their files
 // ═══════════════════════════════════
 // Loaded unpacked from a git checkout, the extension reloads itself once when
 // its files on disk change (after a `git pull` or `lmice checkouts update`),
 // so no browser needs its extensions page opened. Store installs never do.
-const BUILD_FILES = ["manifest.json", "background.js", "content.js", "popup.html", "popup.js", "offscreen.js"];
+const BUILD_FILES = [
+  "manifest.json",
+  "background.js",
+  "content.js",
+  "popup.html",
+  "popup.js",
+  "offscreen.js",
+  "darkmode/color.js",
+  "darkmode/detect.js",
+  "darkmode/media.js",
+  "darkmode/css-engine.js",
+  "darkmode/engine.js",
+];
 
 async function reloadWhenFilesChange() {
   try {

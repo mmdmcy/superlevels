@@ -1,0 +1,979 @@
+(() => {
+  const ns = (globalThis.__SuperLevelsDark = globalThis.__SuperLevelsDark || {});
+  const color = ns.color;
+  const detect = ns.detect;
+  const media = ns.media;
+  const cssEngine = ns.cssEngine;
+
+  if (!color || !detect || !media || !cssEngine) return;
+  if (globalThis.__SuperLevelsDarkEngineLoaded) return;
+  globalThis.__SuperLevelsDarkEngineLoaded = true;
+
+  const CURTAIN_ID = "superlevels-darkmode-curtain";
+  const PAGEDIM_STYLE_ID = "superlevels-pagedim";
+  const FORCE_STYLE_ID = "superlevels-darkmode-force";
+  const FORCE_SVG_ID = "superlevels-darkmode-svg";
+  const FORCE_UNDERLAY_ID = "superlevels-dark-underlay";
+  const PAGE_FILTER_ID = "superlevels-dark-page";
+  const MEDIA_FILTER_ID = "superlevels-dark-media";
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  const DARK_LO = { r: 0.055, g: 0.058, b: 0.066 };
+  const HI_LIGHT = 0.85;
+
+  const host = location.hostname;
+  const darkStorageKey = "darkmode_" + host;
+  const dimStorageKey = "page_dim_" + host;
+  const globalKey = "darkmode_global";
+  const modeStorageKey = "darkmode_mode_" + host;
+  const globalModeKey = "darkmode_mode_global";
+
+  const isTopFrame = (() => {
+    try {
+      return window === window.top;
+    } catch {
+      return false;
+    }
+  })();
+
+  let darkEnabled = true; // ON by default
+  let dimBrightness = 100;
+  let strategy = "auto"; // "auto" (SOTA dynamic) | "force" (SVG filter fallback)
+  let pageKind = "light"; // "light" | "mixed" | "dark"
+  let modeApplied = "off"; // "off" | "dynamic" | "native-dark" | "dark-untouched" | "dark-islands" | "builtin" | "force"
+  let lastReason = "";
+  let prevVerdict = null;
+
+  let storageSynced = false;
+  let curtainTimer = 0;
+  let evaluateTimer = 0;
+  let mutationTimer = 0;
+  let mutationBurstCount = 0;
+  let mutationBurstReset = 0;
+  let isApplying = false;
+
+  let headObserver = null;
+  let rootAttrObserver = null;
+  let bodyObserver = null;
+  const observedShadowRoots = new WeakSet();
+  const processedShadowRoots = new Set(); // WeakRef-like tracked for cleanup
+
+  let lastExternalHtmlClass = "";
+  let lastExternalBodyClass = "";
+
+  function stripOwnClasses(className) {
+    return String(className || "")
+      .split(/\s+/)
+      .filter((c) => c && c !== "sl-dark-active" && !c.startsWith("superlevels-"))
+      .join(" ");
+  }
+
+  function drainObservers() {
+    try { headObserver?.takeRecords(); } catch {}
+    try { rootAttrObserver?.takeRecords(); } catch {}
+    try { bodyObserver?.takeRecords(); } catch {}
+    if (document.documentElement) {
+      lastExternalHtmlClass = stripOwnClasses(document.documentElement.className);
+    }
+    if (document.body) {
+      lastExternalBodyClass = stripOwnClasses(document.body.className);
+    }
+  }
+  const corsCssMap = new Map();
+  const corsPending = new Set();
+  const corsFailed = new Set();
+
+  // ═══════════════════════════════════
+  //  Privacy-safe FOUC curtain (document_start)
+  // ═══════════════════════════════════
+  function installCurtain() {
+    if (document.readyState !== "loading") return;
+    if (document.getElementById(CURTAIN_ID)) return;
+    const style = document.createElement("style");
+    style.id = CURTAIN_ID;
+    style.setAttribute("data-sl-internal", "1");
+    style.textContent =
+      "html:not([data-sl-ready]) { background-color: #141519 !important; color-scheme: dark !important; }";
+    (document.head || document.documentElement).appendChild(style);
+    curtainTimer = setTimeout(liftCurtain, 280);
+  }
+
+  function liftCurtain() {
+    if (curtainTimer) {
+      clearTimeout(curtainTimer);
+      curtainTimer = 0;
+    }
+    if (document.documentElement) {
+      document.documentElement.setAttribute("data-sl-ready", "1");
+    }
+    document.getElementById(CURTAIN_ID)?.remove();
+  }
+
+  // Install curtain synchronously at document_start since dark mode defaults ON.
+  installCurtain();
+
+  // ═══════════════════════════════════
+  //  Page Dim (Brightness 20–100%)
+  // ═══════════════════════════════════
+  function renderPageDim() {
+    const active = dimBrightness < 100 && !(darkEnabled && strategy === "force");
+    document.documentElement.classList.toggle("superlevels-pagedim", active);
+    let style = document.getElementById(PAGEDIM_STYLE_ID);
+    if (active) {
+      if (!style) {
+        style = document.createElement("style");
+        style.id = PAGEDIM_STYLE_ID;
+        style.setAttribute("data-sl-internal", "1");
+        (document.head || document.documentElement).appendChild(style);
+      }
+      const b = (dimBrightness / 100).toFixed(3);
+      style.textContent = `html.superlevels-pagedim { filter: brightness(${b}) !important; }`;
+    } else if (style) {
+      style.remove();
+    }
+  }
+
+  // ═══════════════════════════════════
+  //  Force Invert Fallback (opt-in strategy === "force")
+  // ═══════════════════════════════════
+  function clearForceFilter() {
+    document.documentElement.classList.remove("superlevels-force-dark");
+    document.getElementById(FORCE_STYLE_ID)?.remove();
+    document.getElementById(FORCE_SVG_ID)?.remove();
+    document.getElementById(FORCE_UNDERLAY_ID)?.remove();
+  }
+
+  function applyForceFilter() {
+    clearDynamicAll();
+    document.documentElement.classList.add("superlevels-force-dark");
+
+    let svg = document.getElementById(FORCE_SVG_ID);
+    if (!svg) {
+      svg = document.createElementNS(SVG_NS, "svg");
+      svg.id = FORCE_SVG_ID;
+      svg.setAttribute("data-sl-internal", "1");
+      svg.setAttribute("width", "0");
+      svg.setAttribute("height", "0");
+      svg.setAttribute("aria-hidden", "true");
+      svg.style.position = "absolute";
+      const channels = ["r", "g", "b"];
+      for (const id of [PAGE_FILTER_ID, MEDIA_FILTER_ID]) {
+        const filter = document.createElementNS(SVG_NS, "filter");
+        filter.id = id;
+        filter.setAttribute("color-interpolation-filters", "sRGB");
+        const transfer = document.createElementNS(SVG_NS, "feComponentTransfer");
+        ["R", "G", "B"].forEach((ch, i) => {
+          const func = document.createElementNS(SVG_NS, "feFunc" + ch);
+          func.setAttribute("type", "table");
+          const lo = DARK_LO[channels[i]];
+          const hi = HI_LIGHT;
+          func.setAttribute(
+            "tableValues",
+            id === PAGE_FILTER_ID
+              ? `${hi.toFixed(4)} ${lo.toFixed(4)}`
+              : `${(hi / (hi - lo)).toFixed(4)} ${((hi - 1) / (hi - lo)).toFixed(4)}`
+          );
+          transfer.appendChild(func);
+        });
+        filter.appendChild(transfer);
+        svg.appendChild(filter);
+      }
+      (document.head || document.documentElement).appendChild(svg);
+    }
+
+    let underlay = document.getElementById(FORCE_UNDERLAY_ID);
+    if (!underlay && (document.body || document.documentElement)) {
+      underlay = document.createElement("div");
+      underlay.id = FORCE_UNDERLAY_ID;
+      underlay.setAttribute("data-sl-internal", "1");
+      (document.body || document.documentElement).appendChild(underlay);
+    }
+
+    let style = document.getElementById(FORCE_STYLE_ID);
+    if (!style) {
+      style = document.createElement("style");
+      style.id = FORCE_STYLE_ID;
+      style.setAttribute("data-sl-internal", "1");
+      (document.head || document.documentElement).appendChild(style);
+    }
+    const b = (dimBrightness / 100).toFixed(3);
+    // Notice: do NOT put `picture` in the counter-filter selector (prevents double-inversion
+    // on <picture><img>), reset nested media inside [style*="background-image"], and reset :fullscreen.
+    style.textContent = `
+      html.superlevels-force-dark {
+        filter: url(#${PAGE_FILTER_ID}) hue-rotate(180deg) brightness(${b}) !important;
+      }
+      html.superlevels-force-dark #${FORCE_UNDERLAY_ID} {
+        position: fixed;
+        inset: 0;
+        z-index: -2147483647;
+        background: #fff;
+        pointer-events: none;
+      }
+      html.superlevels-force-dark img,
+      html.superlevels-force-dark video,
+      html.superlevels-force-dark canvas,
+      html.superlevels-force-dark svg image,
+      html.superlevels-force-dark [style*="background-image"] {
+        filter: hue-rotate(180deg) url(#${MEDIA_FILTER_ID}) !important;
+      }
+      html.superlevels-force-dark [style*="background-image"] img,
+      html.superlevels-force-dark [style*="background-image"] video,
+      html.superlevels-force-dark [style*="background-image"] canvas,
+      html.superlevels-force-dark :fullscreen,
+      html.superlevels-force-dark :-webkit-full-screen {
+        filter: none !important;
+      }
+    `;
+
+    pageKind = "light";
+    modeApplied = "force";
+    lastReason = "force-invert";
+    renderPageDim();
+    liftCurtain();
+  }
+
+  // ═══════════════════════════════════
+  //  Shadow DOM discovery & cleanup
+  // ═══════════════════════════════════
+  function discoverShadowRoots(root, out = [], depth = 0) {
+    if (!root || depth > 6 || out.length >= 120) return out;
+    let walker;
+    try {
+      walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    } catch {
+      return out;
+    }
+    let count = 0;
+    let node = walker.nextNode();
+    while (node && count < 4000) {
+      count++;
+      if (node.shadowRoot) {
+        out.push(node.shadowRoot);
+        discoverShadowRoots(node.shadowRoot, out, depth + 1);
+      }
+      node = walker.nextNode();
+    }
+    return out;
+  }
+
+  function clearShadowRoot(sr) {
+    try {
+      cssEngine.clearRoot(sr);
+      media.clearMediaInRoot(sr);
+    } catch {}
+    processedShadowRoots.delete(sr);
+  }
+
+  function clearDynamicAll() {
+    document.documentElement.classList.remove("sl-dark-active");
+    cssEngine.clearRoot(document);
+    media.clearMediaInRoot(document);
+    for (const sr of Array.from(processedShadowRoots)) {
+      clearShadowRoot(sr);
+    }
+  }
+
+  // ═══════════════════════════════════
+  //  Cross-Origin Stylesheet Fetch (via background.js)
+  // ═══════════════════════════════════
+  function collectCorsHrefs(doc) {
+    const hrefs = [];
+    for (const sheet of Array.from(doc.styleSheets || [])) {
+      const owner = sheet.ownerNode;
+      if (owner && owner.id && owner.id.startsWith("superlevels-")) continue;
+      if (!sheet.href) continue;
+      try {
+        // Touching cssRules throws SecurityError on cross-origin sheets without CORS headers.
+        void sheet.cssRules;
+      } catch {
+        hrefs.push(sheet.href);
+      }
+    }
+    return hrefs;
+  }
+
+  function requestCorsStylesheets(hrefs) {
+    if (!hrefs || !hrefs.length) return;
+    if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+
+    let launched = 0;
+    for (const href of hrefs) {
+      if (!href || corsCssMap.has(href) || corsPending.has(href) || corsFailed.has(href)) continue;
+      if (launched >= 16) break;
+      launched++;
+      corsPending.add(href);
+      try {
+        chrome.runtime.sendMessage(
+          { type: "darkmode_fetch_css", url: href, pageOrigin: location.origin },
+          (resp) => {
+            corsPending.delete(href);
+            if (chrome.runtime?.lastError || !resp || !resp.ok || typeof resp.css !== "string") {
+              corsFailed.add(href);
+              return;
+            }
+            corsCssMap.set(href, resp.css);
+            scheduleEvaluate(30);
+          }
+        );
+      } catch {
+        corsPending.delete(href);
+        corsFailed.add(href);
+      }
+    }
+  }
+
+  // ═══════════════════════════════════
+  //  Synchronous Self-Style Suppression for Clean Detection
+  // ═══════════════════════════════════
+  function withOwnStylesDisabled(fn) {
+    const ids = [
+      CURTAIN_ID,
+      cssEngine.BASE_STYLE_ID,
+      cssEngine.DYNAMIC_STYLE_ID,
+      cssEngine.NATIVE_STYLE_ID,
+      FORCE_STYLE_ID,
+    ];
+    const saved = [];
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (el && el.sheet) {
+        saved.push([el.sheet, el.sheet.disabled]);
+        el.sheet.disabled = true;
+      }
+    }
+    const hadActive = document.documentElement.classList.contains("sl-dark-active");
+    if (hadActive) document.documentElement.classList.remove("sl-dark-active");
+    try {
+      return fn();
+    } finally {
+      if (hadActive) document.documentElement.classList.add("sl-dark-active");
+      for (const [sheet, wasDisabled] of saved) {
+        try {
+          sheet.disabled = wasDisabled;
+        } catch {}
+      }
+    }
+  }
+
+  // ═══════════════════════════════════
+  //  Native @media (prefers-color-scheme: dark) Activation
+  // ═══════════════════════════════════
+  function tryActivateNativeDark(extraCssTexts) {
+    const osDark =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches;
+    if (osDark) return false; // Browser already activates native prefers-color-scheme: dark
+
+    const extracted = detect.extractNativeDarkRules(document, extraCssTexts);
+    if (!extracted.hasNativeDark || !extracted.cssText.trim()) return false;
+
+    // Test synchronously inside a single frame: inject ONLY the native dark CSS + color-scheme: dark
+    // while our dynamic styles are disabled, and verify it actually makes the page dark!
+    let nativeEl = document.getElementById(cssEngine.NATIVE_STYLE_ID);
+    if (!nativeEl) {
+      nativeEl = document.createElement("style");
+      nativeEl.id = cssEngine.NATIVE_STYLE_ID;
+      nativeEl.setAttribute("data-sl-internal", "1");
+      (document.head || document.documentElement).appendChild(nativeEl);
+    }
+    nativeEl.textContent =
+      `:root, html { color-scheme: dark !important; }\n` + extracted.cssText;
+
+    let verifiedDark = false;
+    const idsToSuppress = [
+      CURTAIN_ID,
+      cssEngine.BASE_STYLE_ID,
+      cssEngine.DYNAMIC_STYLE_ID,
+      FORCE_STYLE_ID,
+    ];
+    const saved = [];
+    for (const id of idsToSuppress) {
+      const el = document.getElementById(id);
+      if (el && el.sheet) {
+        saved.push([el.sheet, el.sheet.disabled]);
+        el.sheet.disabled = true;
+      }
+    }
+    const hadActive = document.documentElement.classList.contains("sl-dark-active");
+    if (hadActive) document.documentElement.classList.remove("sl-dark-active");
+    if (nativeEl.sheet) nativeEl.sheet.disabled = false;
+
+    try {
+      const probe = detect.detectPageTheme(document, { colorApi: color, prevVerdict: null });
+      const s = probe.signals || {};
+      const textReadable =
+        (s.textWeight || 0) < 20 ||
+        ((s.darkTextShare ?? 0) < 0.25 && (s.lightTextShare ?? 0) >= 0.5);
+      const viewportDarkEnough = (s.viewportLightShare ?? 0) < 0.3;
+      const contentDarkEnough = s.contentLightShare == null || s.contentLightShare < 0.3;
+      verifiedDark =
+        probe.verdict === "dark" && textReadable && viewportDarkEnough && contentDarkEnough;
+    } finally {
+      if (hadActive) document.documentElement.classList.add("sl-dark-active");
+      for (const [sheet, wasDisabled] of saved) {
+        try {
+          sheet.disabled = wasDisabled;
+        } catch {}
+      }
+    }
+
+    if (!verifiedDark) {
+      nativeEl.remove();
+      return false;
+    }
+    return true;
+  }
+
+  // ═══════════════════════════════════
+  //  Shadow DOM Pipeline (Per-Shadow-Root Dark/Light Check)
+  // ═══════════════════════════════════
+  function processAllShadowRoots() {
+    const roots = discoverShadowRoots(document);
+    for (const sr of roots) {
+      // Suppress our styles inside this shadow root during its own theme check
+      const srBase = sr.getElementById?.(cssEngine.BASE_STYLE_ID);
+      const srDyn = sr.getElementById?.(cssEngine.DYNAMIC_STYLE_ID);
+      const prevBase = srBase?.sheet ? srBase.sheet.disabled : null;
+      const prevDyn = srDyn?.sheet ? srDyn.sheet.disabled : null;
+      if (srBase?.sheet) srBase.sheet.disabled = true;
+      if (srDyn?.sheet) srDyn.sheet.disabled = true;
+
+      let srTheme = "light";
+      try {
+        srTheme = detect.detectShadowRootTheme(sr, color);
+      } finally {
+        if (srBase?.sheet && prevBase !== null) srBase.sheet.disabled = prevBase;
+        if (srDyn?.sheet && prevDyn !== null) srDyn.sheet.disabled = prevDyn;
+      }
+
+      if (srTheme === "dark") {
+        clearShadowRoot(sr);
+      } else {
+        cssEngine.applyDynamicToRoot(sr, color, { isShadowRoot: true });
+        cssEngine.applyComputedFallback(sr, color, { maxNodes: 300 });
+        media.processMediaInRoot(sr, { colorApi: color });
+        processedShadowRoots.add(sr);
+        observeShadowRoot(sr);
+      }
+    }
+  }
+
+  function observeShadowRoot(sr) {
+    if (observedShadowRoots.has(sr)) return;
+    observedShadowRoots.add(sr);
+    try {
+      const obs = new MutationObserver(() => {
+        if (!darkEnabled || strategy !== "auto") return;
+        scheduleMutationPass();
+      });
+      obs.observe(sr, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class"] });
+    } catch {}
+  }
+
+  // ═══════════════════════════════════
+  //  Main Evaluation & Application Loop
+  // ═══════════════════════════════════
+  function ensureMinimalAttributeStyle() {
+    let style = document.getElementById(cssEngine.BASE_STYLE_ID);
+    if (!style) {
+      style = document.createElement("style");
+      style.id = cssEngine.BASE_STYLE_ID;
+      style.setAttribute("data-sl-internal", "1");
+      (document.head || document.documentElement).appendChild(style);
+    }
+    style.textContent = `
+      [data-sl-bg] { background-color: var(--sl-bg) !important; }
+      [data-sl-fg] { color: var(--sl-fg) !important; }
+      [data-sl-bd] { border-color: var(--sl-bd) !important; }
+      [data-sl-bgi] { background-image: var(--sl-bgi) !important; }
+      [data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }
+      [data-sl-media="invert-mono"] { filter: invert(1) hue-rotate(180deg) brightness(0.92) !important; }
+      [data-sl-media="invert-diagram"] { filter: invert(0.92) hue-rotate(180deg) contrast(0.95) !important; }
+      [data-sl-media="dim-bright"] { filter: brightness(0.88) contrast(0.97) !important; }
+      [data-sl-media="dim-surface"] { filter: brightness(0.18) !important; }
+      [data-sl-media="qr-preserve"] { filter: brightness(0.90) !important; }
+      [data-sl-media="halo"] { filter: brightness(1.25) drop-shadow(0 0 1px rgba(255,255,255,0.9)) drop-shadow(0 0 2.5px rgba(255,255,255,0.55)) !important; }
+      [data-sl-svg-bg] { fill: #141519 !important; }
+      [data-sl-svg-fg] { fill: #e3e6ec !important; }
+      [data-sl-svg-stroke] { stroke: #e3e6ec !important; }
+    `;
+  }
+
+  function evaluateAndApply() {
+    if (isApplying) return;
+    isApplying = true;
+    try {
+      renderPageDim();
+
+      if (!darkEnabled) {
+        clearForceFilter();
+        clearDynamicAll();
+        modeApplied = "off";
+        lastReason = "disabled";
+        liftCurtain();
+        document.documentElement?.removeAttribute("data-sl-ready");
+        if (typeof color.cleanupProbe === "function") color.cleanupProbe();
+        syncObservers();
+        return;
+      }
+
+      if (strategy === "force") {
+        applyForceFilter();
+        syncObservers();
+        return;
+      }
+
+      clearForceFilter();
+
+      if (!document.body) {
+        // Wait for body before classifying; curtain keeps canvas calm until then.
+        return;
+      }
+
+      // Trigger async fetch of any CORS-blocked stylesheets (deduped)
+      const corsHrefs = collectCorsHrefs(document);
+      if (corsHrefs.length) requestCorsStylesheets(corsHrefs);
+
+      // Step 1: Measure true underlying page theme (with SuperLevels styles suppressed synchronously)
+      const detection = withOwnStylesDisabled(() =>
+        detect.detectPageTheme(document, { colorApi: color, prevVerdict })
+      );
+
+      pageKind = detection.verdict;
+      lastReason = detection.reason || "";
+      prevVerdict = detection.verdict;
+
+      // Built-in SuperLevels dark UI (X Theme / JSON Formatter)
+      if (detection.reason === "superlevels-builtin-dark") {
+        clearDynamicAll();
+        modeApplied = "builtin";
+        liftCurtain();
+        syncObservers();
+        return;
+      }
+
+      // Case A: Page is already dark
+      if (detection.verdict === "dark") {
+        // Clear full-page dynamic styles so already-dark sites stay pixel-pure!
+        document.documentElement.classList.remove("sl-dark-active");
+        cssEngine.clearRoot(document);
+        media.clearMediaInRoot(document);
+
+        // Check for glaring bright light islands (e.g. white embedded widget on dark dashboard)
+        const islands = detection.lightIslands || [];
+        if (islands.length > 0) {
+          ensureMinimalAttributeStyle();
+          cssEngine.applyComputedFallback(document, color, { roots: islands, maxNodes: 300 });
+          for (const island of islands) {
+            media.processMediaInRoot(island, { colorApi: color });
+          }
+          modeApplied = "dark-islands";
+        } else {
+          modeApplied = "dark-untouched";
+        }
+
+        // Still inspect open Shadow DOMs independently (a dark page may host a light widget)
+        processAllShadowRoots();
+        liftCurtain();
+        syncObservers();
+        return;
+      }
+
+      // Case B: Page is currently light/mixed — check if it has a native @media (prefers-color-scheme: dark) theme!
+      const extraCssTexts = Array.from(corsCssMap.values());
+      if (tryActivateNativeDark(extraCssTexts)) {
+        document.documentElement.classList.remove("sl-dark-active");
+        // Remove dynamic/base full sheets while preserving #superlevels-darkmode-native
+        document.getElementById(cssEngine.BASE_STYLE_ID)?.remove();
+        document.getElementById(cssEngine.DYNAMIC_STYLE_ID)?.remove();
+        media.clearMediaInRoot(document);
+
+        // Tame any remaining light islands & light Shadow DOMs on top of native dark
+        const postIslands = detect.findLightIslands(document, color);
+        if (postIslands.length > 0) {
+          ensureMinimalAttributeStyle();
+          cssEngine.applyComputedFallback(document, color, { roots: postIslands, maxNodes: 250 });
+        }
+        processAllShadowRoots();
+        modeApplied = "native-dark";
+        lastReason = "native-prefers-color-scheme-dark";
+        liftCurtain();
+        syncObservers();
+        return;
+      }
+
+      // Case C: Light or mixed page -> run full SOTA OKLCH+APCA Dynamic Engine!
+      document.getElementById(cssEngine.NATIVE_STYLE_ID)?.remove();
+      document.documentElement.classList.add("sl-dark-active");
+
+      const result = cssEngine.applyDynamicToRoot(document, color, { corsCssMap });
+      if (result.corsHrefs && result.corsHrefs.length) {
+        requestCorsStylesheets(result.corsHrefs);
+      }
+
+      cssEngine.applyComputedFallback(document, color, { maxNodes: 800 });
+      media.processMediaInRoot(document, { colorApi: color });
+      processAllShadowRoots();
+
+      modeApplied = "dynamic";
+      liftCurtain();
+      syncObservers();
+    } finally {
+      drainObservers();
+      isApplying = false;
+    }
+  }
+
+  function scheduleEvaluate(delayMs = 60) {
+    if (evaluateTimer) clearTimeout(evaluateTimer);
+    evaluateTimer = setTimeout(() => {
+      evaluateTimer = 0;
+      evaluateAndApply();
+    }, delayMs);
+  }
+
+  // Incremental pass for dynamically added DOM nodes (infinite scroll, modals, lazy images)
+  function runIncrementalPass() {
+    if (isApplying || !darkEnabled || strategy !== "auto" || !document.body) return;
+    const now = Date.now();
+    if (now > mutationBurstReset) {
+      mutationBurstCount = 0;
+      mutationBurstReset = now + 10000;
+    }
+    mutationBurstCount++;
+    if (mutationBurstCount > 60) return; // Backoff against runaway DOM thrashing
+
+    isApplying = true;
+    try {
+      if (modeApplied === "dynamic") {
+        cssEngine.applyInlineStylesInRoot(document, color);
+        cssEngine.applyComputedFallback(document, color, { maxNodes: 500 });
+        media.processMediaInRoot(document, { colorApi: color });
+      } else if (modeApplied === "dark-untouched" || modeApplied === "dark-islands") {
+        const islands = detect.findLightIslands(document, color);
+        if (islands.length > 0) {
+          ensureMinimalAttributeStyle();
+          cssEngine.applyComputedFallback(document, color, { roots: islands, maxNodes: 250 });
+          for (const island of islands) media.processMediaInRoot(island, { colorApi: color });
+          modeApplied = "dark-islands";
+        }
+      }
+      processAllShadowRoots();
+    } finally {
+      drainObservers();
+      isApplying = false;
+    }
+  }
+
+  function scheduleMutationPass() {
+    if (mutationTimer) return;
+    mutationTimer = setTimeout(() => {
+      mutationTimer = 0;
+      runIncrementalPass();
+    }, 120);
+  }
+
+  // ═══════════════════════════════════
+  //  Observers (SPA Hydration, Theme Toggles, Stylesheets, Dynamic Content)
+  // ═══════════════════════════════════
+  function syncObservers() {
+    const wanted = darkEnabled && strategy === "auto" && Boolean(document.body);
+
+    if (!wanted) {
+      headObserver?.disconnect();
+      headObserver = null;
+      rootAttrObserver?.disconnect();
+      rootAttrObserver = null;
+      bodyObserver?.disconnect();
+      bodyObserver = null;
+      if (evaluateTimer) {
+        clearTimeout(evaluateTimer);
+        evaluateTimer = 0;
+      }
+      if (mutationTimer) {
+        clearTimeout(mutationTimer);
+        mutationTimer = 0;
+      }
+      return;
+    }
+
+    // 1. Watch <head> for new/changed <style>, <link rel="stylesheet">, <meta name="color-scheme">
+    if (!headObserver && document.head) {
+      headObserver = new MutationObserver((mutations) => {
+        if (isApplying) return;
+        let relevant = false;
+        for (const m of mutations) {
+          for (const node of [...m.addedNodes, ...m.removedNodes]) {
+            if (node.nodeType !== 1) continue;
+            if (node.id && node.id.startsWith("superlevels-")) continue;
+            const tag = node.tagName;
+            if (tag === "STYLE" || tag === "LINK" || tag === "META") {
+              relevant = true;
+              if (tag === "LINK" && node.rel === "stylesheet") {
+                node.addEventListener("load", () => scheduleEvaluate(40), { once: true });
+              }
+            }
+          }
+          if (
+            m.type === "characterData" &&
+            m.target?.parentElement?.tagName === "STYLE" &&
+            !m.target.parentElement.id?.startsWith("superlevels-")
+          ) {
+            relevant = true;
+          }
+        }
+        if (relevant) scheduleEvaluate(60);
+      });
+      headObserver.observe(document.head, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    }
+
+    // 2. Watch html & body theme attributes/classes (SPA hydration & in-page light/dark toggles!)
+    if (!rootAttrObserver) {
+      lastExternalHtmlClass = stripOwnClasses(document.documentElement?.className);
+      lastExternalBodyClass = stripOwnClasses(document.body?.className);
+      rootAttrObserver = new MutationObserver((mutations) => {
+        if (isApplying) return;
+        for (const m of mutations) {
+          if (m.attributeName === "data-sl-ready") continue;
+          if (m.attributeName === "class") {
+            const ext = stripOwnClasses(m.target?.className);
+            if (m.target === document.documentElement) {
+              if (ext === lastExternalHtmlClass) continue;
+              lastExternalHtmlClass = ext;
+            } else if (m.target === document.body) {
+              if (ext === lastExternalBodyClass) continue;
+              lastExternalBodyClass = ext;
+            }
+          }
+          scheduleEvaluate(50);
+          return;
+        }
+      });
+      const attrFilter = [
+        "class",
+        "style",
+        "data-theme",
+        "data-color-mode",
+        "data-color-scheme",
+        "data-bs-theme",
+        "data-mode",
+        "data-dark-theme",
+        "theme",
+      ];
+      rootAttrObserver.observe(document.documentElement, { attributes: true, attributeFilter: attrFilter });
+      if (document.body) {
+        rootAttrObserver.observe(document.body, { attributes: true, attributeFilter: attrFilter });
+      }
+    }
+
+    // 3. Watch body subtree for dynamically loaded content, images, shadow hosts, style tags
+    if (!bodyObserver && document.body) {
+      bodyObserver = new MutationObserver((mutations) => {
+        if (isApplying) return;
+        let hasStyleTag = false;
+        let hasContent = false;
+        for (const m of mutations) {
+          if (m.type === "attributes") {
+            const el = m.target;
+            if (el.id && el.id.startsWith("superlevels-")) continue;
+            if (m.attributeName === "style") hasContent = true;
+          } else {
+            for (const node of m.addedNodes) {
+              if (node.nodeType !== 1) continue;
+              if (node.id && node.id.startsWith("superlevels-")) continue;
+              if (node.tagName === "STYLE" || node.tagName === "LINK") {
+                hasStyleTag = true;
+              } else {
+                hasContent = true;
+              }
+            }
+          }
+        }
+        if (hasStyleTag) scheduleEvaluate(60);
+        else if (hasContent) scheduleMutationPass();
+      });
+      bodyObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["style"],
+      });
+    }
+  }
+
+  // ═══════════════════════════════════
+  //  Storage & Messaging Sync
+  // ═══════════════════════════════════
+  function applyDarkMode(enabled, nextStrategy) {
+    darkEnabled = Boolean(enabled);
+    if (nextStrategy === "auto" || nextStrategy === "force") {
+      strategy = nextStrategy;
+    }
+    prevVerdict = null;
+    evaluateAndApply();
+  }
+
+  function applyPageDim(brightness) {
+    dimBrightness = Math.max(20, Math.min(100, Number(brightness) || 100));
+    if (darkEnabled && strategy === "force") {
+      applyForceFilter();
+    } else {
+      renderPageDim();
+    }
+  }
+
+  function syncFromStorage() {
+    if (typeof chrome === "undefined" || !chrome.storage?.local) {
+      storageSynced = true;
+      evaluateAndApply();
+      return;
+    }
+    chrome.storage.local.get(
+      [darkStorageKey, dimStorageKey, globalKey, modeStorageKey, globalModeKey],
+      (data) => {
+        storageSynced = true;
+        const siteState = data[darkStorageKey];
+        const globalState = data[globalKey];
+        // ON BY DEFAULT when neither site nor global preference is saved
+        darkEnabled =
+          siteState !== undefined
+            ? Boolean(siteState)
+            : globalState !== undefined
+              ? Boolean(globalState)
+              : true;
+
+        dimBrightness = Math.max(20, Math.min(100, Number(data[dimStorageKey]) || 100));
+
+        const siteMode = data[modeStorageKey];
+        const globalMode = data[globalModeKey];
+        strategy =
+          siteMode === "auto" || siteMode === "force"
+            ? siteMode
+            : globalMode === "auto" || globalMode === "force"
+              ? globalMode
+              : "auto";
+
+        if (!darkEnabled) {
+          liftCurtain();
+        }
+        evaluateAndApply();
+      }
+    );
+  }
+
+  syncFromStorage();
+
+  // Lifecycle hooks: DOMContentLoaded, load, and bounded SPA hydration re-checks
+  function onBodyReady() {
+    if (!storageSynced) return;
+    evaluateAndApply();
+    // Attach load listeners to any pending <link rel="stylesheet">
+    for (const link of document.querySelectorAll('link[rel~="stylesheet"]')) {
+      if (!link.sheet) {
+        link.addEventListener("load", () => scheduleEvaluate(40), { once: true });
+      }
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", onBodyReady, { once: true });
+  } else {
+    setTimeout(onBodyReady, 0);
+  }
+
+  window.addEventListener(
+    "load",
+    () => {
+      if (darkEnabled && strategy === "auto") {
+        scheduleEvaluate(40);
+        // Bounded hydration follow-ups for SPAs that style asynchronously after load
+        setTimeout(() => {
+          if (darkEnabled && strategy === "auto") evaluateAndApply();
+        }, 550);
+        setTimeout(() => {
+          if (darkEnabled && strategy === "auto") evaluateAndApply();
+        }, 1600);
+      }
+    },
+    { once: true }
+  );
+
+  // React to OS color-scheme switches live
+  try {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq && typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", () => {
+        if (darkEnabled && strategy === "auto") {
+          prevVerdict = null;
+          scheduleEvaluate(40);
+        }
+      });
+    }
+  } catch {}
+
+  // React to SPA navigations
+  window.addEventListener("popstate", () => {
+    if (darkEnabled && strategy === "auto") scheduleEvaluate(120);
+  });
+  window.addEventListener("hashchange", () => {
+    if (darkEnabled && strategy === "auto") scheduleEvaluate(120);
+  });
+  try {
+    if (window.navigation && typeof window.navigation.addEventListener === "function") {
+      window.navigation.addEventListener("navigatesuccess", () => {
+        if (darkEnabled && strategy === "auto") scheduleEvaluate(150);
+      });
+    }
+  } catch {}
+
+  // Storage change sync across all open tabs and frames
+  if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      const watched = [darkStorageKey, dimStorageKey, globalKey, modeStorageKey, globalModeKey];
+      if (!watched.some((key) => key in changes)) return;
+      prevVerdict = null;
+      syncFromStorage();
+    });
+  }
+
+  // Popup RPC messages (top frame answers darkmode_query; all frames follow toggles/dim)
+  if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (msg.type === "darkmode_toggle") {
+        applyDarkMode(msg.enabled, msg.mode);
+        if (isTopFrame) sendResponse({ ok: true });
+        return undefined;
+      }
+      if (msg.type === "darkmode_query") {
+        if (!isTopFrame) return undefined;
+        sendResponse({
+          active: darkEnabled,
+          host,
+          strategy,
+          pageKind,
+          modeApplied,
+          reason: lastReason,
+          inverting:
+            darkEnabled &&
+            (strategy === "force" ||
+              modeApplied === "dynamic" ||
+              modeApplied === "native-dark" ||
+              modeApplied === "dark-islands"),
+        });
+        return undefined;
+      }
+      if (msg.type === "page_dim_set") {
+        applyPageDim(msg.brightness);
+        if (isTopFrame) sendResponse({ ok: true, brightness: dimBrightness });
+        return undefined;
+      }
+      return undefined;
+    });
+  }
+})();

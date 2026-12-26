@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "🚀 SuperLevels Privacy Fork",
-  "version": "2.6",
+  "version": "2.7",
   "description": "Privacy-hardened browser tools with per-site page dimming, volume boosting, dark mode, cookie editing, redirect tracing, focus tools, and picture-in-picture.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "cookies", "webRequest", "webNavigation", "contentSettings", "scripting", "activeTab", "tabCapture", "offscreen"],
@@ -10,7 +10,7 @@
     "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
   },
   "background": {
-    "scripts": ["background.js"],
+    "scripts": ["darkmode/media.js", "background.js"],
     "service_worker": "background.js"
   },
   "browser_specific_settings": {
@@ -28,9 +28,23 @@
     "default_popup": "popup.html",
     "default_title": "🚀 SuperLevels Privacy Fork"
   },
-  "content_scripts": [{
-    "matches": ["http://*/*", "https://*/*"],
-    "js": ["content.js"],
-    "run_at": "document_start"
-  }]
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": [
+        "darkmode/color.js",
+        "darkmode/detect.js",
+        "darkmode/media.js",
+        "darkmode/css-engine.js",
+        "darkmode/engine.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ]
 }
