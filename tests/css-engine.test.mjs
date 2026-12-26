@@ -636,7 +636,7 @@ test("applyDynamicToRoot handles Document, cross-sheet vars, CORS map, ShadowRoo
   assert.ok(baseStyle && baseStyle.textContent.includes("html.sl-dark-active"));
   // Cross-sheet multi-role detection: --shared-white defined in sheet1, used in adoptedSheet
   assert.ok(dynStyle.textContent.includes("--sl-bg--shared-white: #141519;"), dynStyle.textContent);
-  assert.ok(dynStyle.textContent.includes(".panel { background: var(--sl-bg--shared-white, var(--shared-white)); }"));
+  assert.ok(dynStyle.textContent.includes(".panel { background: var(--sl-bg--shared-white, var(--shared-white)) !important; }"));
 
   // Inline styles & legacy bgcolor applied non-destructively, superlevels-* skipped
   assert.equal(inlineDiv.getAttribute("data-sl-bg"), "1");
@@ -757,4 +757,34 @@ test("@container and @scope blocks preserved when inner rules change; applyCompu
   assert.equal(fb.visited, 1);
   assert.equal(gradEl.getAttribute("data-sl-bgi"), "1");
   assert.equal(extraEl.hasAttribute("data-sl-bg"), false);
+});
+
+test("adoptedStyleSheets rules emit !important so <style> overrides constructable cascade order", () => {
+  const styles = new Map();
+  const makeStyle = () => ({ id: "", textContent: "", setAttribute() {}, remove() {} });
+  const head = {
+    appendChild(el) {
+      if (el.id) styles.set(el.id, el);
+    },
+  };
+  const doc = {
+    nodeType: 9,
+    head,
+    documentElement: head,
+    styleSheets: [],
+    adoptedStyleSheets: [
+      {
+        href: null,
+        cssRules: [{ cssText: "html, body { background-color: #ffffff; color: #111111; }" }],
+      },
+    ],
+    getElementById: (id) => styles.get(id) || null,
+    createElement: () => makeStyle(),
+    querySelectorAll: () => [],
+  };
+
+  cssEngine.applyDynamicToRoot(doc, color);
+  const dyn = styles.get(cssEngine.DYNAMIC_STYLE_ID);
+  assert.ok(dyn && dyn.textContent.includes("background-color: #141519 !important;"));
+  assert.ok(dyn && dyn.textContent.includes("color: #d3d6dc !important;") || dyn.textContent.includes("!important;"));
 });

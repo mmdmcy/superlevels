@@ -1270,13 +1270,13 @@
     return { changed, value: working };
   }
 
-  function rewriteDeclarations(declarations, varRoles, activeCompanions, colorApi, baseUrl) {
+  function rewriteDeclarations(declarations, varRoles, activeCompanions, colorApi, baseUrl, forceImportant) {
     const out = [];
     const refBgRgb = extractRuleMappedBgRgb(declarations, colorApi);
 
     for (let i = 0; i < declarations.length; i++) {
       const decl = declarations[i];
-      const suffix = decl.important ? " !important" : "";
+      const suffix = decl.important || forceImportant ? " !important" : "";
 
       if (decl.isCustom) {
         const entry = varRoles.get(decl.prop);
@@ -1362,12 +1362,12 @@
     return out;
   }
 
-  function emitAstNode(node, varRoles, activeCompanions, colorApi, baseUrl, stats, indent) {
+  function emitAstNode(node, varRoles, activeCompanions, colorApi, baseUrl, stats, indent, forceImportant) {
     const pad = indent || "";
     const childPad = node.type === "root" ? "" : pad + "  ";
     const declLines =
       node.declarations && node.declarations.length > 0
-        ? rewriteDeclarations(node.declarations, varRoles, activeCompanions, colorApi, baseUrl)
+        ? rewriteDeclarations(node.declarations, varRoles, activeCompanions, colorApi, baseUrl, forceImportant)
         : [];
     stats.rewrittenCount += declLines.length;
 
@@ -1377,7 +1377,7 @@
         const ch = node.children[i];
         if (ch.type === "at-statement") continue;
         if (ch.type === "at-block" && !CONDITIONAL_AT_RULES.has(ch.name)) continue;
-        const rendered = emitAstNode(ch, varRoles, activeCompanions, colorApi, baseUrl, stats, childPad);
+        const rendered = emitAstNode(ch, varRoles, activeCompanions, colorApi, baseUrl, stats, childPad, forceImportant);
         if (rendered) childBlocks.push(rendered);
       }
     }
@@ -1413,10 +1413,10 @@
     return pad + header + " {\n" + bodyParts.join("\n") + "\n" + pad + "}";
   }
 
-  function rewriteAst(ast, varRoles, activeCompanions, colorApi, baseUrl) {
+  function rewriteAst(ast, varRoles, activeCompanions, colorApi, baseUrl, forceImportant) {
     const stats = { rewrittenCount: 0 };
     const rootNode = { type: "root", declarations: ast.declarations, children: ast.children };
-    const css = emitAstNode(rootNode, varRoles, activeCompanions, colorApi, baseUrl, stats, "");
+    const css = emitAstNode(rootNode, varRoles, activeCompanions, colorApi, baseUrl, stats, "", forceImportant);
     return { css, rewrittenCount: stats.rewrittenCount };
   }
 
@@ -1648,12 +1648,12 @@
       // Ignore stylesheet iteration failures
     }
 
-    // 2. root.adoptedStyleSheets
+    // 2. root.adoptedStyleSheets (cascade after <style> per CSSOM spec, so emit !important)
     const adopted = getAdoptedStyleSheets(root);
     for (let i = 0; i < adopted.length; i++) {
       const ser = serializeStyleSheet(adopted[i], null);
       if (!ser.corsBlocked && ser.text) {
-        sources.push({ ast: parseCss(ser.text), baseUrl: ser.href });
+        sources.push({ ast: parseCss(ser.text), baseUrl: ser.href, fromAdopted: true });
       }
     }
 
@@ -1671,7 +1671,7 @@
     const chunks = [];
     let ruleCount = 0;
     for (let i = 0; i < sources.length; i++) {
-      const res = rewriteAst(sources[i].ast, varRoles, activeCompanions, api, sources[i].baseUrl);
+      const res = rewriteAst(sources[i].ast, varRoles, activeCompanions, api, sources[i].baseUrl, Boolean(sources[i].fromAdopted));
       if (res.css) {
         chunks.push(res.css);
         ruleCount += res.rewrittenCount;
