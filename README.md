@@ -50,7 +50,7 @@ In managed Microsoft Edge profiles, your organization can block unpacked extensi
 2. Click **Load Temporary Add-on...**.
 3. Select `manifest.json` from this folder.
 
-Firefox 140 or newer is supported through an MV3 background-script fallback. The JS toggle may be unavailable because Firefox does not expose Chromium's `contentSettings.javascript` API.
+Firefox 140 or newer is supported through an MV3 background-script fallback. The JS toggle may be unavailable because Firefox does not expose Chromium's `contentSettings.javascript` API, and Firefox's built-in JSON viewer (`devtools.jsonview.enabled`) handles `application/json` responses unless disabled.
 
 After loading the extension, reload any already-open media tab before using Volume Booster. Some DRM-protected or cross-origin media can reject Web Audio processing; Superlevels reports that failure instead of silently changing the player.
 

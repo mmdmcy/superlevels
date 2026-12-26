@@ -70,7 +70,7 @@ function redactUrl(rawUrl) {
     for (const key of url.searchParams.keys()) {
       url.searchParams.set(key, "[redacted]");
     }
-    return url.toString();
+    return url.toString().replace(/=%5Bredacted%5D/g, "=[redacted]");
   } catch {
     return String(rawUrl || "").split("#")[0];
   }
@@ -79,7 +79,14 @@ function redactUrl(rawUrl) {
 // When a new main-frame navigation starts, reset the chain
 chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   if (details.frameId !== 0) return;
-  redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null };
+  const existing = redirectData[details.tabId];
+  // Firefox fires onBeforeNavigate again for redirect targets after webRequest.onBeforeRedirect;
+  // preserve the recorded redirect hops when continuing to that pending target.
+  if (existing && existing.pendingRedirectUrl && existing.pendingRedirectUrl === redactUrl(details.url)) {
+    existing.pendingRedirectUrl = null;
+    return;
+  }
+  redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
 });
 
 // Capture each redirect hop
@@ -87,14 +94,16 @@ chrome.webRequest.onBeforeRedirect.addListener(
   (details) => {
     if (details.type !== "main_frame") return;
     if (!redirectData[details.tabId]) {
-      redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null };
+      redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
     }
+    const targetUrl = redactUrl(details.redirectUrl);
     redirectData[details.tabId].chain.push({
       url: redactUrl(details.url),
       statusCode: details.statusCode,
       statusLine: details.statusLine || "",
-      redirectUrl: redactUrl(details.redirectUrl),
+      redirectUrl: targetUrl,
     });
+    redirectData[details.tabId].pendingRedirectUrl = targetUrl;
   },
   { urls: ["http://*/*", "https://*/*"] }
 );
@@ -104,10 +113,11 @@ chrome.webRequest.onCompleted.addListener(
   (details) => {
     if (details.type !== "main_frame") return;
     if (!redirectData[details.tabId]) {
-      redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null };
+      redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
     }
     redirectData[details.tabId].finalUrl = redactUrl(details.url);
     redirectData[details.tabId].finalStatus = details.statusCode;
+    redirectData[details.tabId].pendingRedirectUrl = null;
   },
   { urls: ["http://*/*", "https://*/*"] }
 );
@@ -120,7 +130,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // Respond to popup requests
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "getRedirects") {
-    sendResponse(redirectData[msg.tabId] || { chain: [], finalUrl: null, finalStatus: null });
+    const entry = redirectData[msg.tabId];
+    sendResponse(
+      entry
+        ? { chain: entry.chain, finalUrl: entry.finalUrl, finalStatus: entry.finalStatus }
+        : { chain: [], finalUrl: null, finalStatus: null }
+    );
   }
   if (msg.type === "pip") {
     chrome.scripting.executeScript({

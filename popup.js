@@ -274,10 +274,21 @@ document.getElementById("btnExport").addEventListener("click", () => {
   URL.revokeObjectURL(url);
 });
 
+function isHostOnlyDomain(host) {
+  const h = String(host || "").trim().replace(/^\./, "");
+  if (!h) return true;
+  if (!h.includes(".")) return true; // localhost or single-label intranet host
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true; // IPv4
+  if (h.includes(":")) return true; // IPv6
+  return false;
+}
+
 // Add Cookie Modal
 const addModal = document.getElementById("addModal");
 document.getElementById("btnAdd").addEventListener("click", () => {
-  document.getElementById("newDomain").value = currentDomain ? "." + currentDomain : "";
+  document.getElementById("newDomain").value = currentDomain
+    ? (isHostOnlyDomain(currentDomain) ? currentDomain : "." + currentDomain)
+    : "";
   document.getElementById("newPath").value = "/";
   document.getElementById("newName").value = "";
   document.getElementById("newValue").value = "";
@@ -292,18 +303,32 @@ addModal.addEventListener("click", (e) => {
 document.getElementById("modalSave").addEventListener("click", async () => {
   const name = document.getElementById("newName").value.trim();
   if (!name) return;
-  const domain = document.getElementById("newDomain").value.trim();
+  const rawDomain = document.getElementById("newDomain").value.trim();
+  const cleanHost = rawDomain.replace(/^\./, "") || currentDomain;
+  if (!cleanHost) return;
   const path = document.getElementById("newPath").value.trim() || "/";
-  const url = `https://${domain.replace(/^\./, "")}${path}`;
-  await chrome.cookies.set({
+  let protocol = "https:";
+  try {
+    if (currentUrl) protocol = new URL(currentUrl).protocol;
+  } catch {}
+  if (protocol !== "http:" && protocol !== "https:") protocol = "https:";
+  const url = `${protocol}//${cleanHost}${path}`;
+  const details = {
     url,
     name,
     value: document.getElementById("newValue").value,
-    domain,
     path,
-  });
-  addModal.classList.remove("show");
-  loadCookies();
+  };
+  if (rawDomain && !isHostOnlyDomain(rawDomain)) {
+    details.domain = rawDomain;
+  }
+  try {
+    await chrome.cookies.set(details);
+    addModal.classList.remove("show");
+    loadCookies();
+  } catch (err) {
+    cookieDomainEl.textContent = err?.message || "Could not save cookie.";
+  }
 });
 
 // ═══════════════════════════════════
@@ -321,7 +346,7 @@ function redactUrlForDisplay(rawUrl) {
     for (const key of url.searchParams.keys()) {
       url.searchParams.set(key, "[redacted]");
     }
-    return url.toString();
+    return url.toString().replace(/=%5Bredacted%5D/g, "=[redacted]");
   } catch {
     return String(rawUrl || "").split("#")[0];
   }
