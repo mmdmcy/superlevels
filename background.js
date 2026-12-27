@@ -77,102 +77,139 @@ function redactUrl(rawUrl) {
 }
 
 // When a new main-frame navigation starts, reset the chain
-chrome.webNavigation.onBeforeNavigate.addListener((details) => {
-  if (details.frameId !== 0) return;
-  const existing = redirectData[details.tabId];
-  // Firefox fires onBeforeNavigate again for redirect targets after webRequest.onBeforeRedirect;
-  // preserve the recorded redirect hops when continuing to that pending target.
-  if (existing && existing.pendingRedirectUrl && existing.pendingRedirectUrl === redactUrl(details.url)) {
-    existing.pendingRedirectUrl = null;
-    return;
-  }
-  redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
-});
+if (typeof chrome !== "undefined" && chrome.webNavigation?.onBeforeNavigate) {
+  chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+    if (details.frameId !== 0 || details.tabId < 0) return;
+    const existing = redirectData[details.tabId];
+    // Firefox fires onBeforeNavigate again for redirect targets after webRequest.onBeforeRedirect;
+    // preserve the recorded redirect hops when continuing to that pending target.
+    if (existing && existing.pendingRedirectUrl && existing.pendingRedirectUrl === redactUrl(details.url)) {
+      existing.pendingRedirectUrl = null;
+      return;
+    }
+    redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
+  });
+}
 
 // Capture each redirect hop
-chrome.webRequest.onBeforeRedirect.addListener(
-  (details) => {
-    if (details.type !== "main_frame") return;
-    if (!redirectData[details.tabId]) {
-      redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
-    }
-    const targetUrl = redactUrl(details.redirectUrl);
-    redirectData[details.tabId].chain.push({
-      url: redactUrl(details.url),
-      statusCode: details.statusCode,
-      statusLine: details.statusLine || "",
-      redirectUrl: targetUrl,
-    });
-    redirectData[details.tabId].pendingRedirectUrl = targetUrl;
-  },
-  { urls: ["http://*/*", "https://*/*"] }
-);
+if (typeof chrome !== "undefined" && chrome.webRequest?.onBeforeRedirect) {
+  chrome.webRequest.onBeforeRedirect.addListener(
+    (details) => {
+      if (details.type !== "main_frame" || details.tabId < 0) return;
+      if (!redirectData[details.tabId]) {
+        redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
+      }
+      const targetUrl = redactUrl(details.redirectUrl);
+      redirectData[details.tabId].chain.push({
+        url: redactUrl(details.url),
+        statusCode: details.statusCode,
+        statusLine: details.statusLine || "",
+        redirectUrl: targetUrl,
+      });
+      redirectData[details.tabId].pendingRedirectUrl = targetUrl;
+    },
+    { urls: ["http://*/*", "https://*/*"] }
+  );
+}
 
 // Capture final completed request
-chrome.webRequest.onCompleted.addListener(
-  (details) => {
-    if (details.type !== "main_frame") return;
-    if (!redirectData[details.tabId]) {
-      redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
+if (typeof chrome !== "undefined" && chrome.webRequest?.onCompleted) {
+  chrome.webRequest.onCompleted.addListener(
+    (details) => {
+      if (details.type !== "main_frame" || details.tabId < 0) return;
+      if (!redirectData[details.tabId]) {
+        redirectData[details.tabId] = { chain: [], finalUrl: null, finalStatus: null, pendingRedirectUrl: null };
+      }
+      redirectData[details.tabId].finalUrl = redactUrl(details.url);
+      redirectData[details.tabId].finalStatus = details.statusCode;
+      redirectData[details.tabId].pendingRedirectUrl = null;
+    },
+    { urls: ["http://*/*", "https://*/*"] }
+  );
+}
+
+// Clean up on tab close or replacement
+if (typeof chrome !== "undefined" && chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    delete redirectData[tabId];
+  });
+}
+if (typeof chrome !== "undefined" && chrome.tabs?.onReplaced) {
+  chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
+    if (redirectData[removedTabId]) {
+      redirectData[addedTabId] = redirectData[removedTabId];
+      delete redirectData[removedTabId];
     }
-    redirectData[details.tabId].finalUrl = redactUrl(details.url);
-    redirectData[details.tabId].finalStatus = details.statusCode;
-    redirectData[details.tabId].pendingRedirectUrl = null;
-  },
-  { urls: ["http://*/*", "https://*/*"] }
-);
+  });
+}
 
-// Clean up on tab close
-chrome.tabs.onRemoved.addListener((tabId) => {
-  delete redirectData[tabId];
-});
+function isExtensionPageSender(sender) {
+  if (!sender) return false;
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.runtime?.id &&
+    sender.id &&
+    sender.id !== chrome.runtime.id
+  ) {
+    return false;
+  }
+  const url = String(sender.url || "");
+  if (typeof chrome !== "undefined" && typeof chrome.runtime?.getURL === "function") {
+    return url.startsWith(chrome.runtime.getURL(""));
+  }
+  return !sender.tab && /^(?:chrome|moz)-extension:\/\//i.test(url);
+}
 
-// Respond to popup requests
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type === "getRedirects") {
-    const entry = redirectData[msg.tabId];
-    sendResponse(
-      entry
-        ? { chain: entry.chain, finalUrl: entry.finalUrl, finalStatus: entry.finalStatus }
-        : { chain: [], finalUrl: null, finalStatus: null }
-    );
-  }
-  if (msg.type === "pip") {
-    chrome.scripting.executeScript({
-      target: { tabId: msg.tabId },
-      func: () => {
-        if (document.pictureInPictureElement) {
-          document.exitPictureInPicture();
-          return { action: "exited" };
-        }
-        const videos = Array.from(document.querySelectorAll("video"));
-        if (!videos.length) return { error: "No video found on this page" };
-        const playing = videos.filter(v => !v.paused && !v.ended);
-        let video;
-        if (playing.length) {
-          video = playing.reduce((a, b) =>
-            (b.videoWidth * b.videoHeight) > (a.videoWidth * a.videoHeight) ? b : a
-          );
-        } else {
-          video = videos.reduce((a, b) =>
-            (b.videoWidth * b.videoHeight) > (a.videoWidth * a.videoHeight) ? b : a
-          );
-        }
-        if (typeof video.requestPictureInPicture !== "function") {
-          return { error: "Picture-in-Picture is not supported by this browser" };
-        }
-        return video.requestPictureInPicture()
-          .then(() => ({ action: "entered" }))
-          .catch(e => ({ error: e.message }));
-      },
-    }).then(results => {
-      sendResponse(results[0]?.result || { error: "No result" });
-    }).catch(err => {
-      sendResponse({ error: err.message });
-    });
-    return true; // async sendResponse
-  }
-});
+// Respond to popup requests (restricted to extension pages, never web content scripts)
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!isExtensionPageSender(sender)) return undefined;
+    if (msg.type === "getRedirects") {
+      const entry = redirectData[msg.tabId];
+      sendResponse(
+        entry
+          ? { chain: entry.chain, finalUrl: entry.finalUrl, finalStatus: entry.finalStatus }
+          : { chain: [], finalUrl: null, finalStatus: null }
+      );
+    }
+    if (msg.type === "pip") {
+      chrome.scripting.executeScript({
+        target: { tabId: msg.tabId },
+        func: () => {
+          if (document.pictureInPictureElement) {
+            document.exitPictureInPicture();
+            return { action: "exited" };
+          }
+          const videos = Array.from(document.querySelectorAll("video"));
+          if (!videos.length) return { error: "No video found on this page" };
+          const playing = videos.filter(v => !v.paused && !v.ended);
+          let video;
+          if (playing.length) {
+            video = playing.reduce((a, b) =>
+              (b.videoWidth * b.videoHeight) > (a.videoWidth * a.videoHeight) ? b : a
+            );
+          } else {
+            video = videos.reduce((a, b) =>
+              (b.videoWidth * b.videoHeight) > (a.videoWidth * a.videoHeight) ? b : a
+            );
+          }
+          if (typeof video.requestPictureInPicture !== "function") {
+            return { error: "Picture-in-Picture is not supported by this browser" };
+          }
+          return video.requestPictureInPicture()
+            .then(() => ({ action: "entered" }))
+            .catch(e => ({ error: e.message }));
+        },
+      }).then(results => {
+        sendResponse(results[0]?.result || { error: "No result" });
+      }).catch(err => {
+        sendResponse({ error: err.message });
+      });
+      return true; // async sendResponse
+    }
+    return undefined;
+  });
+}
 
 const DEPRECATED_PRIVATE_KEYS = [
   "acr_host",
@@ -186,7 +223,9 @@ const DEPRECATED_PRIVATE_KEYS = [
 ];
 
 function cleanupDeprecatedPrivateData() {
-  chrome.storage.local.remove(DEPRECATED_PRIVATE_KEYS).catch(() => {});
+  if (typeof chrome !== "undefined" && chrome.storage?.local?.remove) {
+    chrome.storage.local.remove(DEPRECATED_PRIVATE_KEYS).catch(() => {});
+  }
 }
 
 // ═══════════════════════════════════
@@ -281,23 +320,27 @@ async function setCapturedTabVolume(tabId, percent) {
   });
 }
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type !== "volume_capture_set") return undefined;
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!isExtensionPageSender(sender) || msg.type !== "volume_capture_set") return undefined;
 
-  setCapturedTabVolume(msg.tabId, msg.percent)
-    .then(sendResponse)
-    .catch((err) => {
-      sendResponse({
-        supported: hasChromiumTabCapture(),
-        active: false,
-        error: err?.message || "Could not capture this tab's audio.",
+    setCapturedTabVolume(msg.tabId, msg.percent)
+      .then(sendResponse)
+      .catch((err) => {
+        sendResponse({
+          supported: hasChromiumTabCapture(),
+          active: false,
+          error: err?.message || "Could not capture this tab's audio.",
+        });
       });
-    });
-  return true;
-});
+    return true;
+  });
+}
 
 cleanupDeprecatedPrivateData();
-chrome.runtime.onInstalled.addListener(cleanupDeprecatedPrivateData);
+if (typeof chrome !== "undefined" && chrome.runtime?.onInstalled) {
+  chrome.runtime.onInstalled.addListener(cleanupDeprecatedPrivateData);
+}
 
 // ═══════════════════════════════════
 //  Dark Mode CORS CSS & Image Analyzer
@@ -326,22 +369,38 @@ function dmCacheSet(map, key, val, max) {
   }
 }
 
+function normalizeHostForSecurity(hostname) {
+  return String(hostname || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+}
+
 function isLoopbackHost(hostname) {
-  const h = String(hostname || "").toLowerCase();
+  const h = normalizeHostForSecurity(hostname);
   return (
     h === "localhost" ||
     h === "127.0.0.1" ||
     h === "::1" ||
-    h === "[::1]" ||
     h.endsWith(".localhost")
   );
 }
 
 function isPrivateOrLocalHost(hostname) {
-  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  const h = normalizeHostForSecurity(hostname);
   if (!h) return true;
   if (isLoopbackHost(h)) return true;
-  if (h.endsWith(".local") || h.endsWith(".internal")) return true;
+  if (
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".lan") ||
+    h.endsWith(".localdomain") ||
+    h === "home.arpa" ||
+    h.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
   // Block single-integer / hex / octal IPv4 obfuscations (e.g. 2130706433, 0x7f000001, 0177.0.0.1)
   if (/^(?:0x[0-9a-f]+|\d+)$/i.test(h)) return true;
   if (/^\d{1,3}(\.\d{1,3}){1,3}$/.test(h)) {
@@ -353,14 +412,24 @@ function isPrivateOrLocalHost(hostname) {
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true; // Multicast (224/4), reserved & broadcast (240/4, 255.255.255.255)
+    return false;
   }
-  // IPv6 loopback, unspecified, IPv4-mapped (::ffff:...), ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8)
+  // IPv6 special-use, private, loopback, embedded-IPv4, NAT64, 6to4, site-local, link-local, multicast
   if (h.includes(":")) {
     if (h === "::" || h === "::1" || /^0+(?::0+)*:[01]$/.test(h)) return true;
+    if (h.startsWith("::") && h.length > 2) return true; // ::/96 IPv4-compatible & ::ffff:0:0/96
     if (h.includes("::ffff:") || /^0*:0*:0*:0*:0*:ffff:/i.test(h)) return true;
-    if (/^(?:fc|fd|ff)[0-9a-f]{2}:/i.test(h)) return true;
-    if (/^fe[89ab][0-9a-f]:/i.test(h)) return true;
+    if (/^(?:fc|fd|ff)[0-9a-f]{2}:/i.test(h)) return true; // ULA fc00::/7 & multicast ff00::/8
+    if (/^fe[89ab][0-9a-f]:/i.test(h)) return true; // Link-local fe80::/10
+    if (/^fe[cdef][0-9a-f]:/i.test(h)) return true; // Deprecated site-local fec0::/10
+    if (/^64:ff9b(?::1)?:/i.test(h)) return true; // NAT64 well-known & local-use prefixes
+    if (/^2002:/i.test(h)) return true; // 6to4 embedded IPv4
+    if (/^100::/i.test(h)) return true; // Discard-only prefix
+    return false;
   }
+  // Single-label intranet hostnames (e.g. "metadata", "intranet", "router")
+  if (!h.includes(".")) return true;
   return false;
 }
 
@@ -372,52 +441,72 @@ function isAllowedDarkmodeFetchUrl(rawUrl, pageOrigin) {
     return false;
   }
   if (target.protocol !== "http:" && target.protocol !== "https:") return false;
-  if (isPrivateOrLocalHost(target.hostname)) {
-    // Allow loopback/private fetches only when the requesting page itself is loopback/private
-    // (supports local dev servers and automated tests without exposing LAN to public pages).
+  const targetHost = normalizeHostForSecurity(target.hostname);
+  if (isPrivateOrLocalHost(targetHost)) {
+    // Allow loopback/private fetches only when the requesting FRAME itself is loopback/private
+    // (supports local dev servers and automated tests without exposing LAN to public pages/iframes).
     let pageHost = "";
     try {
-      pageHost = new URL(pageOrigin || "").hostname;
+      pageHost = normalizeHostForSecurity(new URL(pageOrigin || "").hostname);
     } catch {
       return false;
     }
-    if (isLoopbackHost(target.hostname) && isLoopbackHost(pageHost)) return true;
-    if (target.hostname === pageHost) return true;
+    if (!pageHost) return false;
+    if (isLoopbackHost(targetHost) && isLoopbackHost(pageHost)) return true;
+    if (targetHost === pageHost) return true;
     return false;
   }
   return true;
 }
 
-async function fetchBoundedBytes(url, maxBytes, incognito, pageOrigin) {
+async function fetchBoundedBytes(url, maxBytes, incognito) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    let currentUrl = url;
-    let resp = null;
-    for (let hop = 0; hop < 4; hop++) {
-      resp = await fetch(currentUrl, {
-        credentials: "omit",
-        referrerPolicy: "no-referrer",
-        cache: incognito ? "no-store" : "force-cache",
-        redirect: "manual",
-        signal: controller.signal,
-      });
-      if (resp.status >= 300 && resp.status < 400) {
-        const loc = resp.headers.get("location");
-        if (!loc) return { ok: false, status: resp.status };
-        const nextUrl = new URL(loc, currentUrl).toString();
-        if (!isAllowedDarkmodeFetchUrl(nextUrl, pageOrigin)) {
-          return { ok: false, error: "blocked-redirect" };
-        }
-        currentUrl = nextUrl;
-        continue;
-      }
-      break;
+    const resp = await fetch(url, {
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
+      cache: incognito ? "no-store" : "force-cache",
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+      return { ok: false, error: "blocked-redirect" };
     }
-    if (!resp || !resp.ok) return { ok: false, status: resp?.status || 0 };
+    if (!resp.ok) return { ok: false, status: resp.status || 0 };
     const contentLength = Number(resp.headers.get("content-length") || 0);
-    if (contentLength > maxBytes) return { ok: false, error: "too-large" };
+    if (contentLength > maxBytes) {
+      controller.abort();
+      return { ok: false, error: "too-large" };
+    }
     const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+
+    // Stream body incrementally to cap RAM even when Content-Length is absent (chunked transfer).
+    if (resp.body && typeof resp.body.getReader === "function") {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          controller.abort();
+          return { ok: false, error: "too-large" };
+        }
+        chunks.push(value);
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return { ok: true, buffer: merged.buffer, contentType };
+    }
+
     const buf = await resp.arrayBuffer();
     if (buf.byteLength > maxBytes) return { ok: false, error: "too-large" };
     return { ok: true, buffer: buf, contentType };
@@ -430,7 +519,9 @@ async function fetchBoundedBytes(url, maxBytes, incognito, pageOrigin) {
 
 async function handleDarkmodeFetchCss(msg, sender) {
   const url = String(msg.url || "");
-  const pageOrigin = sender?.tab?.url || msg.pageOrigin || "";
+  // Always use the requesting frame's URL (sender.url), never the outer tab's URL,
+  // so a third-party iframe embedded in a localhost page cannot fetch loopback/LAN assets.
+  const pageOrigin = sender?.url || msg.pageOrigin || "";
   if (!isAllowedDarkmodeFetchUrl(url, pageOrigin)) {
     return { ok: false, error: "blocked-url" };
   }
@@ -439,7 +530,7 @@ async function handleDarkmodeFetchCss(msg, sender) {
     const cached = dmCacheGet(DM_CSS_CACHE, url);
     if (cached !== undefined) return { ok: true, css: cached, cached: true };
   }
-  const res = await fetchBoundedBytes(url, DM_CSS_MAX_BYTES, incognito, pageOrigin);
+  const res = await fetchBoundedBytes(url, DM_CSS_MAX_BYTES, incognito);
   if (!res.ok) return res;
   const css = new TextDecoder("utf-8", { fatal: false }).decode(res.buffer);
   if (!incognito) dmCacheSet(DM_CSS_CACHE, url, css, DM_CSS_CACHE_MAX);
@@ -451,7 +542,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
   if (!media) return { ok: false, error: "media-unavailable" };
 
   const url = String(msg.url || "");
-  const pageOrigin = sender?.tab?.url || msg.pageOrigin || "";
+  const pageOrigin = sender?.url || msg.pageOrigin || "";
   if (!isAllowedDarkmodeFetchUrl(url, pageOrigin)) {
     return { ok: false, error: "blocked-url" };
   }
@@ -461,7 +552,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
     if (cached !== undefined) return { ok: true, ...cached, cached: true };
   }
 
-  const res = await fetchBoundedBytes(url, DM_IMG_MAX_BYTES, incognito, pageOrigin);
+  const res = await fetchBoundedBytes(url, DM_IMG_MAX_BYTES, incognito);
   if (!res.ok) return res;
 
   // SVG assets: classify directly from XML markup without OffscreenCanvas raster quirks
@@ -545,21 +636,23 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
   }
 }
 
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type === "darkmode_fetch_css") {
-    handleDarkmodeFetchCss(msg, sender)
-      .then(sendResponse)
-      .catch((err) => sendResponse({ ok: false, error: err?.message || "error" }));
-    return true;
-  }
-  if (msg.type === "darkmode_analyze_image") {
-    handleDarkmodeAnalyzeImage(msg, sender)
-      .then(sendResponse)
-      .catch((err) => sendResponse({ ok: false, error: err?.message || "error" }));
-    return true;
-  }
-  return undefined;
-});
+if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type === "darkmode_fetch_css") {
+      handleDarkmodeFetchCss(msg, sender)
+        .then(sendResponse)
+        .catch((err) => sendResponse({ ok: false, error: err?.message || "error" }));
+      return true;
+    }
+    if (msg.type === "darkmode_analyze_image") {
+      handleDarkmodeAnalyzeImage(msg, sender)
+        .then(sendResponse)
+        .catch((err) => sendResponse({ ok: false, error: err?.message || "error" }));
+      return true;
+    }
+    return undefined;
+  });
+}
 
 // ═══════════════════════════════════
 //  Unpacked installs follow their files
@@ -573,6 +666,7 @@ const BUILD_FILES = [
   "content.js",
   "popup.html",
   "popup.js",
+  "offscreen.html",
   "offscreen.js",
   "darkmode/color.js",
   "darkmode/detect.js",
@@ -582,6 +676,7 @@ const BUILD_FILES = [
 ];
 
 async function reloadWhenFilesChange() {
+  if (typeof chrome === "undefined" || !chrome.management?.getSelf) return;
   try {
     const self = await chrome.management.getSelf();
     if (self.installType !== "development") return;
@@ -601,3 +696,17 @@ async function reloadWhenFilesChange() {
 }
 
 reloadWhenFilesChange();
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    redactUrl,
+    isExtensionPageSender,
+    isLoopbackHost,
+    isPrivateOrLocalHost,
+    isAllowedDarkmodeFetchUrl,
+    fetchBoundedBytes,
+    handleDarkmodeFetchCss,
+    handleDarkmodeAnalyzeImage,
+    BUILD_FILES,
+  };
+}
