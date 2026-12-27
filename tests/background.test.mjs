@@ -52,7 +52,10 @@ test("SSRF guard blocks all private, loopback, trailing-dot, single-label, and s
     "http://[fe90::1]/a.css",
     "http://[fec0::1]/a.css",
     "http://[fc00::1]/a.css",
+    "http://[fc::1]/a.css",
+    "http://[fd::1]/a.css",
     "http://[fd12::1]/a.css",
+    "http://[ff::1]/a.css",
     "http://[ff02::1]/a.css",
     "file:///etc/passwd",
     "data:text/css,body{color:red}",
@@ -99,6 +102,14 @@ test("handleDarkmodeFetchCss uses sender.url (frame origin), never outer localho
   );
   assert.equal(res.ok, false);
   assert.equal(res.error, "blocked-url");
+
+  // Sandboxed / opaque iframe with empty sender.url must NEVER trust msg.pageOrigin
+  const sandboxed = await bg.handleDarkmodeFetchCss(
+    { url: "http://127.0.0.1:9999/admin.css", pageOrigin: "http://localhost:3000" },
+    { url: "", tab: { url: "http://localhost:3000/app", incognito: false } }
+  );
+  assert.equal(sandboxed.ok, false);
+  assert.equal(sandboxed.error, "blocked-url");
 });
 
 test("fetchBoundedBytes aborts streaming chunked responses exceeding maxBytes and blocks opaque redirects", async () => {
@@ -213,6 +224,31 @@ test("fetchBoundedBytes aborts streaming chunked responses exceeding maxBytes an
     );
     assert.equal(evilRedir.ok, false);
     assert.equal(evilRedir.error, "blocked-redirect");
+
+    // 6. Public CDN redirecting to loopback is STILL blocked even when requested from a localhost page
+    const localhostPivot = await bg.fetchBoundedBytes(
+      "https://cdn.example.com/pivot.css",
+      1024,
+      false,
+      "http://localhost:3000/"
+    );
+    assert.equal(localhostPivot.ok, false);
+    assert.equal(localhostPivot.error, "blocked-redirect");
+
+    // 7. handleDarkmodeFetchCss rejects non-CSS content-types (e.g. HTML login walls)
+    globalThis.fetch = async () => ({
+      type: "basic",
+      status: 200,
+      ok: true,
+      headers: new Headers({ "content-type": "text/html; charset=utf-8" }),
+      arrayBuffer: async () => new TextEncoder().encode("<html>login</html>").buffer,
+    });
+    const htmlResp = await bg.handleDarkmodeFetchCss(
+      { url: "https://cdn.example.com/login-wall.css" },
+      { url: "https://public.example.com/", tab: { incognito: true } }
+    );
+    assert.equal(htmlResp.ok, false);
+    assert.equal(htmlResp.error, "non-css");
   } finally {
     globalThis.fetch = origFetch;
   }

@@ -57,8 +57,11 @@
 
   const MAX_DIRTY_ROOTS = 80;
   const pendingDirtyRoots = new Set();
+  const dirtyShadowRoots = new Set();
   let pendingDirtyOverflow = false;
   let pendingDirtyAttrChange = false;
+
+  const NON_RETRYABLE_CORS_ERRORS = new Set(["blocked-url", "blocked-redirect", "too-large", "non-css"]);
 
   let headObserver = null;
   let rootAttrObserver = null;
@@ -352,9 +355,13 @@
             const lastErr = chrome.runtime?.lastError;
             if (lastErr || !resp || !resp.ok || typeof resp.css !== "string") {
               if (corsFailures.size >= MAX_CORS_FAILED_ENTRIES) corsFailures.clear();
-              const nextFails = (corsFailures.get(href) || 0) + 1;
+              const isPermanent =
+                !lastErr &&
+                resp &&
+                (NON_RETRYABLE_CORS_ERRORS.has(resp.error) || (resp.status >= 400 && resp.status < 500));
+              const nextFails = isPermanent ? MAX_CORS_RETRIES : (corsFailures.get(href) || 0) + 1;
               corsFailures.set(href, nextFails);
-              // Allow one retry on transient failures (e.g. MV3 service worker waking up)
+              // Allow one retry ONLY on transient failures (e.g. MV3 service worker waking up / 5xx)
               if (nextFails < MAX_CORS_RETRIES) {
                 setTimeout(() => {
                   if (darkEnabled && strategy === "auto" && !corsCssMap.has(href)) {
@@ -486,35 +493,47 @@
   // ═══════════════════════════════════
   //  Shadow DOM Pipeline (Per-Shadow-Root Dark/Light Check)
   // ═══════════════════════════════════
+  function processShadowRoot(sr) {
+    if (!sr || !sr.host || !sr.host.isConnected) return;
+    // Suppress our styles inside this shadow root during its own theme check
+    const srBase = sr.getElementById?.(cssEngine.BASE_STYLE_ID);
+    const srDyn = sr.getElementById?.(cssEngine.DYNAMIC_STYLE_ID);
+    const prevBase = srBase?.sheet ? srBase.sheet.disabled : null;
+    const prevDyn = srDyn?.sheet ? srDyn.sheet.disabled : null;
+    if (srBase?.sheet) srBase.sheet.disabled = true;
+    if (srDyn?.sheet) srDyn.sheet.disabled = true;
+
+    let srTheme = "light";
+    try {
+      srTheme = detect.detectShadowRootTheme(sr, color);
+    } finally {
+      if (srBase?.sheet && prevBase !== null) srBase.sheet.disabled = prevBase;
+      if (srDyn?.sheet && prevDyn !== null) srDyn.sheet.disabled = prevDyn;
+    }
+
+    if (srTheme === "dark") {
+      clearShadowRoot(sr);
+    } else {
+      const srRes = cssEngine.applyDynamicToRoot(sr, color, { isShadowRoot: true, corsCssMap });
+      if (srRes.corsHrefs && srRes.corsHrefs.length) {
+        requestCorsStylesheets(srRes.corsHrefs);
+      }
+      cssEngine.applyComputedFallback(sr, color, {
+        maxNodes: 300,
+        hasCascadeLayers: Boolean(srRes.hasCascadeLayers),
+      });
+      media.processMediaInRoot(sr, { colorApi: color });
+      processedShadowRoots.add(sr);
+      observeShadowRoot(sr);
+    }
+  }
+
   function processAllShadowRoots() {
     pruneDetachedShadowRoots();
+    dirtyShadowRoots.clear();
     const roots = discoverShadowRoots(document);
     for (const sr of roots) {
-      // Suppress our styles inside this shadow root during its own theme check
-      const srBase = sr.getElementById?.(cssEngine.BASE_STYLE_ID);
-      const srDyn = sr.getElementById?.(cssEngine.DYNAMIC_STYLE_ID);
-      const prevBase = srBase?.sheet ? srBase.sheet.disabled : null;
-      const prevDyn = srDyn?.sheet ? srDyn.sheet.disabled : null;
-      if (srBase?.sheet) srBase.sheet.disabled = true;
-      if (srDyn?.sheet) srDyn.sheet.disabled = true;
-
-      let srTheme = "light";
-      try {
-        srTheme = detect.detectShadowRootTheme(sr, color);
-      } finally {
-        if (srBase?.sheet && prevBase !== null) srBase.sheet.disabled = prevBase;
-        if (srDyn?.sheet && prevDyn !== null) srDyn.sheet.disabled = prevDyn;
-      }
-
-      if (srTheme === "dark") {
-        clearShadowRoot(sr);
-      } else {
-        cssEngine.applyDynamicToRoot(sr, color, { isShadowRoot: true });
-        cssEngine.applyComputedFallback(sr, color, { maxNodes: 300 });
-        media.processMediaInRoot(sr, { colorApi: color });
-        processedShadowRoots.add(sr);
-        observeShadowRoot(sr);
-      }
+      processShadowRoot(sr);
     }
   }
 
@@ -523,6 +542,7 @@
     try {
       const obs = new MutationObserver(() => {
         if (isApplying || !darkEnabled || strategy !== "auto") return;
+        dirtyShadowRoots.add(sr);
         scheduleMutationPass();
       });
       obs.observe(sr, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class"] });
@@ -549,6 +569,10 @@
       [data-sl-fg] { color: var(--sl-fg) !important; }
       [data-sl-fg-fill] { -webkit-text-fill-color: var(--sl-fg) !important; }
       [data-sl-bd] { border-color: var(--sl-bd) !important; }
+      [data-sl-bd-t] { border-top-color: var(--sl-bd-t) !important; }
+      [data-sl-bd-r] { border-right-color: var(--sl-bd-r) !important; }
+      [data-sl-bd-b] { border-bottom-color: var(--sl-bd-b) !important; }
+      [data-sl-bd-l] { border-left-color: var(--sl-bd-l) !important; }
       [data-sl-bgi] { background-image: var(--sl-bgi) !important; }
       [data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }
       [data-sl-media="invert-mono"] { filter: invert(1) hue-rotate(180deg) brightness(0.92) !important; }
@@ -684,12 +708,16 @@
         requestCorsStylesheets(result.corsHrefs);
       }
       // When the dynamic stylesheet changed (e.g. newly arrived CORS sheets), clear stale
-      // pre-CORS fallback attributes so clean rewritten CSS rules take over natively.
+      // pre-CORS fallback attributes so clean rewritten CSS rules take over natively, then
+      // immediately sweep both the main budget and current viewport (covers scrolled SPAs).
       if (result.cssChanged && typeof cssEngine.clearFallbackOverrides === "function") {
         cssEngine.clearFallbackOverrides(document);
       }
 
       cssEngine.applyComputedFallback(document, color, { maxNodes: 3500, hasCascadeLayers });
+      if (window.scrollY > 200) {
+        cssEngine.applyComputedFallback(document, color, { maxNodes: 1500, viewportOnly: true, hasCascadeLayers });
+      }
       media.processMediaInRoot(document, { colorApi: color });
       processAllShadowRoots();
 
@@ -736,31 +764,35 @@
       ? Array.from(pendingDirtyRoots).filter((n) => n && n.isConnected)
       : null;
     const hadAttrChange = pendingDirtyAttrChange;
+    const dirtyShadows = Array.from(dirtyShadowRoots);
     pendingDirtyRoots.clear();
+    dirtyShadowRoots.clear();
     pendingDirtyOverflow = false;
     pendingDirtyAttrChange = false;
 
     isApplying = true;
     try {
       if (modeApplied === "dynamic") {
-        cssEngine.applyInlineStylesInRoot(document, color);
         if (dirtyRoots && dirtyRoots.length > 0) {
+          for (let i = 0; i < dirtyRoots.length; i++) {
+            cssEngine.applyInlineStylesInRoot(dirtyRoots[i], color);
+          }
           cssEngine.applyComputedFallback(document, color, {
             roots: dirtyRoots,
             maxNodes: 2000,
             revalidateExisting: hadAttrChange,
             hasCascadeLayers,
           });
-          // Also ensure any open modal / viewport overlays are covered
-          cssEngine.applyComputedFallback(document, color, {
-            maxNodes: 1200,
-            viewportOnly: true,
-            hasCascadeLayers,
-          });
+          for (let i = 0; i < dirtyRoots.length; i++) {
+            media.processMediaInRoot(dirtyRoots[i], { colorApi: color });
+            const subShadows = discoverShadowRoots(dirtyRoots[i]);
+            for (const sr of subShadows) dirtyShadows.push(sr);
+          }
         } else {
+          cssEngine.applyInlineStylesInRoot(document, color);
           cssEngine.applyComputedFallback(document, color, { maxNodes: 2400, hasCascadeLayers });
+          media.processMediaInRoot(document, { colorApi: color });
         }
-        media.processMediaInRoot(document, { colorApi: color });
       } else if (modeApplied === "dark-untouched" || modeApplied === "dark-islands") {
         const islands = detect.findLightIslands(document, color);
         if (islands.length > 0) {
@@ -770,7 +802,12 @@
           modeApplied = "dark-islands";
         }
       }
-      processAllShadowRoots();
+      // Only re-process shadow roots that were newly discovered or observed mutating
+      if (dirtyShadows.length > 0) {
+        pruneDetachedShadowRoots();
+        const uniq = new Set(dirtyShadows);
+        for (const sr of uniq) processShadowRoot(sr);
+      }
     } finally {
       drainObservers();
       isApplying = false;

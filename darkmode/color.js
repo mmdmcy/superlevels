@@ -1285,8 +1285,29 @@
     const C = oklch[1];
     const hRad = oklch[2];
 
-    // Already light: always leave untouched
-    if (L >= 0.72) return makeMapResult(false, [r, g, b], a);
+    // Already light: leave untouched unless an explicit elevated background fails contrast
+    if (L >= 0.72) {
+      if (!refBgRgb || (Math.abs(apcaLc([r, g, b], bg)) >= 55 && wcagContrast([r, g, b], bg) >= 4.5)) {
+        return makeMapResult(false, [r, g, b], a);
+      }
+      // Lift lightness along the same hue (or cool neutral) to satisfy contrast on elevated dark cards
+      const liftC = C < 0.035 ? 0.0085 : C;
+      const liftH = C < 0.035 ? 265 * DEG_TO_RAD : hRad;
+      let lo = L;
+      let hi = 0.98;
+      let bestRgb = oklchToSrgb(hi, liftC, liftH);
+      for (let i = 0; i < 16; i++) {
+        const mid = (lo + hi) * 0.5;
+        const cand = oklchToSrgb(mid, liftC, liftH);
+        if (Math.abs(apcaLc(cand, bg)) >= 55 && wcagContrast(cand, bg) >= 4.5) {
+          bestRgb = cand;
+          hi = mid;
+        } else {
+          lo = mid;
+        }
+      }
+      return makeMapResult(true, bestRgb, a);
+    }
 
     // If caller supplied an explicit reference background and contrast is already strong, leave untouched
     if (refBgRgb && Math.abs(apcaLc([r, g, b], bg)) >= 55 && wcagContrast([r, g, b], bg) >= 4.5) {

@@ -641,3 +641,58 @@ test("classifyPixels: monochrome white-bg avatar/identicon is preserved (never i
   assert.equal(avatar.action, "none");
   assert.equal(avatar.reason, "avatar-preserve");
 });
+
+test("classifyPixels: smooth grayscale studio product photo on white stays dim-bright (never inverted)", () => {
+  const buf = new Uint8ClampedArray(32 * 32 * 4);
+  for (let y = 0; y < 32; y++) {
+    for (let x = 0; x < 32; x++) {
+      const idx = (y * 32 + x) * 4;
+      const inProduct = x >= 8 && x <= 23 && y >= 10 && y <= 21;
+      // Smooth metallic silver shading across many gray buckets (like a studio aluminum product shot)
+      const v = inProduct ? Math.round(60 + ((x - 8) / 15) * 165) : 255;
+      buf[idx] = v;
+      buf[idx + 1] = v;
+      buf[idx + 2] = v;
+      buf[idx + 3] = 255;
+    }
+  }
+  const res = classifyPixels(buf, 32, 32, { naturalWidth: 400, naturalHeight: 400, src: "product.jpg" });
+  assert.equal(res.action, "dim-bright");
+});
+
+test("processInlineSvg: lifts dark-navy wordmark (#0A2540) while preserving vibrant accent (#556CD6)", () => {
+  const makePath = (fill) => {
+    const attrs = new Map([["fill", fill]]);
+    return {
+      tagName: "path",
+      style: {},
+      parentElement: null,
+      closest: () => null,
+      getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+    };
+  };
+  const pWord = makePath("#0A2540");
+  const pAccent = makePath("#556CD6");
+  const svgAttrs = new Map([["viewBox", "0 0 120 25"]]);
+  const svg = {
+    nodeType: 1,
+    id: "",
+    tagName: "svg",
+    style: {},
+    parentElement: null,
+    closest: () => null,
+    getAttribute: (k) => (svgAttrs.has(k) ? svgAttrs.get(k) : null),
+    setAttribute: (k, v) => svgAttrs.set(k, String(v)),
+    removeAttribute: (k) => svgAttrs.delete(k),
+    querySelectorAll: (sel) => (sel.includes("path") ? [pWord, pAccent] : []),
+  };
+  pWord.parentElement = svg;
+  pAccent.parentElement = svg;
+
+  const res = media.processMediaElement(svg, { assumeDark: true });
+  assert.equal(res.action, "invert-mono");
+  assert.equal(pWord.getAttribute("data-sl-svg-fg"), "1");
+  assert.equal(pAccent.getAttribute("data-sl-svg-fg"), null);
+});

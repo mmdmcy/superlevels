@@ -420,9 +420,9 @@ function isPrivateOrLocalHost(hostname) {
     if (h === "::" || h === "::1" || /^0+(?::0+)*:[01]$/.test(h)) return true;
     if (h.startsWith("::") && h.length > 2) return true; // ::/96 IPv4-compatible & ::ffff:0:0/96
     if (h.includes("::ffff:") || /^0*:0*:0*:0*:0*:ffff:/i.test(h)) return true;
-    if (/^(?:fc|fd|ff)[0-9a-f]{2}:/i.test(h)) return true; // ULA fc00::/7 & multicast ff00::/8
-    if (/^fe[89ab][0-9a-f]:/i.test(h)) return true; // Link-local fe80::/10
-    if (/^fe[cdef][0-9a-f]:/i.test(h)) return true; // Deprecated site-local fec0::/10
+    if (/^(?:fc|fd|ff)[0-9a-f]{0,2}:/i.test(h)) return true; // ULA fc00::/7 & multicast ff00::/8 (incl. compressed fd::1)
+    if (/^fe[89ab][0-9a-f]{0,1}:/i.test(h)) return true; // Link-local fe80::/10
+    if (/^fe[cdef][0-9a-f]{0,1}:/i.test(h)) return true; // Deprecated site-local fec0::/10
     if (/^64:ff9b(?::1)?:/i.test(h)) return true; // NAT64 well-known & local-use prefixes
     if (/^2002:/i.test(h)) return true; // 6to4 embedded IPv4
     if (/^100::/i.test(h)) return true; // Discard-only prefix
@@ -460,6 +460,28 @@ function isAllowedDarkmodeFetchUrl(rawUrl, pageOrigin) {
 }
 
 const DM_MAX_REDIRECTS = 3;
+const DM_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const DM_NON_CSS_TYPES = [
+  "text/html",
+  "application/xhtml",
+  "application/json",
+  "application/javascript",
+  "text/javascript",
+  "application/pdf",
+  "application/octet-stream",
+  "image/",
+  "video/",
+  "audio/",
+  "font/",
+];
+
+function isPrivateUrlHost(rawUrl) {
+  try {
+    return isPrivateOrLocalHost(new URL(rawUrl).hostname);
+  } catch {
+    return true;
+  }
+}
 
 async function fetchBoundedBytes(url, maxBytes, incognito, pageOrigin) {
   const controller = new AbortController();
@@ -478,7 +500,8 @@ async function fetchBoundedBytes(url, maxBytes, incognito, pageOrigin) {
       if (resp.type === "opaqueredirect") {
         return { ok: false, error: "blocked-redirect" };
       }
-      if (resp.status >= 300 && resp.status < 400) {
+      if (DM_REDIRECT_STATUSES.has(resp.status)) {
+        try { await resp.body?.cancel?.(); } catch {}
         if (hop === DM_MAX_REDIRECTS) {
           return { ok: false, error: "blocked-redirect" };
         }
@@ -492,11 +515,17 @@ async function fetchBoundedBytes(url, maxBytes, incognito, pageOrigin) {
         } catch {
           return { ok: false, error: "blocked-redirect" };
         }
-        if (!isAllowedDarkmodeFetchUrl(nextUrl, pageOrigin || "")) {
+        // Never let a public URL redirect into loopback/LAN even when requested by a localhost page
+        const hopOrigin = isPrivateUrlHost(currentUrl) ? (pageOrigin || "") : "";
+        if (!isAllowedDarkmodeFetchUrl(nextUrl, hopOrigin)) {
           return { ok: false, error: "blocked-redirect" };
         }
         currentUrl = nextUrl;
         continue;
+      }
+      if (resp.status >= 300 && resp.status < 400) {
+        try { await resp.body?.cancel?.(); } catch {}
+        return { ok: false, status: resp.status };
       }
       break;
     }
@@ -546,9 +575,9 @@ async function fetchBoundedBytes(url, maxBytes, incognito, pageOrigin) {
 
 async function handleDarkmodeFetchCss(msg, sender) {
   const url = String(msg.url || "");
-  // Always use the requesting frame's URL (sender.url), never the outer tab's URL,
-  // so a third-party iframe embedded in a localhost page cannot fetch loopback/LAN assets.
-  const pageOrigin = sender?.url || msg.pageOrigin || "";
+  // Always trust only browser-provided sender.url (frame origin), never msg.pageOrigin or outer tab.url,
+  // so sandboxed/third-party iframes cannot spoof localhost and fetch loopback/LAN assets.
+  const pageOrigin = sender?.url || "";
   if (!isAllowedDarkmodeFetchUrl(url, pageOrigin)) {
     return { ok: false, error: "blocked-url" };
   }
@@ -559,6 +588,10 @@ async function handleDarkmodeFetchCss(msg, sender) {
   }
   const res = await fetchBoundedBytes(url, DM_CSS_MAX_BYTES, incognito, pageOrigin);
   if (!res.ok) return res;
+  const ct = (res.contentType || "").toLowerCase();
+  if (ct && DM_NON_CSS_TYPES.some((bad) => ct.includes(bad))) {
+    return { ok: false, error: "non-css" };
+  }
   const css = new TextDecoder("utf-8", { fatal: false }).decode(res.buffer);
   if (!incognito) dmCacheSet(DM_CSS_CACHE, url, css, DM_CSS_CACHE_MAX);
   return { ok: true, css };
@@ -569,7 +602,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
   if (!media) return { ok: false, error: "media-unavailable" };
 
   const url = String(msg.url || "");
-  const pageOrigin = sender?.url || msg.pageOrigin || "";
+  const pageOrigin = sender?.url || "";
   if (!isAllowedDarkmodeFetchUrl(url, pageOrigin)) {
     return { ok: false, error: "blocked-url" };
   }

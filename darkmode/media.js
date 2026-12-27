@@ -728,22 +728,24 @@
       if (isAvatar) {
         return { action: "none", reason: "avatar-preserve", features };
       }
-      if (!isColorful && (whiteRatio >= 0.45 || bimodalScore >= 0.75) && grayBuckets <= 0.875) {
+      // Line-art diagrams and math formulas are strongly bimodal (black ink on white) with sparse mid-gray
+      // buckets; continuous-tone silver/grayscale studio product shots span many mid-gray buckets -> dim-bright.
+      if (!isColorful && bimodalScore >= 0.78 && grayBuckets <= 0.56) {
         return { action: "invert-diagram", reason: "white-bg-mono-diagram", features };
       }
       if (
         isColorful &&
         whiteRatio >= 0.55 &&
-        centerBuckets <= 0.008 &&
+        centerBuckets <= 0.006 &&
         vividRatio <= 0.35 &&
-        bimodalScore >= 0.6
+        bimodalScore >= 0.65
       ) {
         return { action: "invert-diagram", reason: "white-bg-flat-chart", features };
       }
-      if (centerBuckets > 0.008 || vividRatio > 0.35) {
+      if (centerBuckets > 0.006 || vividRatio > 0.35) {
         return { action: "dim-bright", reason: "white-bg-complex", features };
       }
-      if (whiteRatio >= 0.65 && !isColorful) {
+      if (whiteRatio >= 0.65 && !isColorful && bimodalScore >= 0.72 && grayBuckets <= 0.56) {
         return { action: "invert-diagram", reason: "white-bg-graphic", features };
       }
       return { action: "dim-bright", reason: "white-bg-other", features };
@@ -1403,7 +1405,9 @@
       if (c.a < 0.05) return;
       const luma = rgbLuma(c.r, c.g, c.b);
       const chroma = rgbChroma(c.r, c.g, c.b);
-      if (chroma >= CHROMA_CHROMATIC) {
+      // Ultra-dark tinted ink (e.g. #0A2540 dark navy wordmarks) is perceptually near-black on dark surfaces;
+      // don't count it as a distinct vibrant hue so dual-tone logos (dark wordmark + 1 accent) still lift the wordmark.
+      if (chroma >= CHROMA_CHROMATIC && luma >= 0.18) {
         const hb = rgbHueBucket(c.r, c.g, c.b);
         if (hb >= 0) hueMask |= 1 << hb;
       }
@@ -1524,24 +1528,24 @@
       if (parentIsDark || assumeDark) {
         for (let i = 0; i < entries.length; i++) {
           const e = entries[i];
-          if (
+          const fillLuma = e.fill && !e.fill.currentColor && e.fill.a >= 0.05 ? rgbLuma(e.fill.r, e.fill.g, e.fill.b) : 1;
+          const fillDark =
             (e.fill &&
               !e.fill.currentColor &&
               e.fill.a >= 0.05 &&
-              rgbChroma(e.fill.r, e.fill.g, e.fill.b) <= CHROMA_CHROMATIC &&
-              rgbLuma(e.fill.r, e.fill.g, e.fill.b) < LUMA_DARK) ||
-            e.implicitDark
-          ) {
+              (fillLuma < 0.18 || (rgbChroma(e.fill.r, e.fill.g, e.fill.b) <= CHROMA_CHROMATIC && fillLuma < LUMA_DARK))) ||
+            e.implicitDark;
+          if (fillDark) {
             e.node.setAttribute("data-sl-svg-fg", "1");
           }
-          if (
+          const strokeLuma = e.stroke && !e.stroke.currentColor && e.stroke.a >= 0.05 ? rgbLuma(e.stroke.r, e.stroke.g, e.stroke.b) : 1;
+          const strokeDark =
             (e.stroke &&
               !e.stroke.currentColor &&
               e.stroke.a >= 0.05 &&
-              rgbChroma(e.stroke.r, e.stroke.g, e.stroke.b) <= CHROMA_CHROMATIC &&
-              rgbLuma(e.stroke.r, e.stroke.g, e.stroke.b) < LUMA_DARK) ||
-            e.inheritedDarkStroke
-          ) {
+              (strokeLuma < 0.18 || (rgbChroma(e.stroke.r, e.stroke.g, e.stroke.b) <= CHROMA_CHROMATIC && strokeLuma < LUMA_DARK))) ||
+            e.inheritedDarkStroke;
+          if (strokeDark) {
             e.node.setAttribute("data-sl-svg-stroke", "1");
           }
         }

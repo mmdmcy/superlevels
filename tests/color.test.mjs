@@ -760,11 +760,20 @@ test("transformGradient: transparent bright scroll-fade stops map to dark canvas
   assert.ok(fade.css.includes("#141519"));
 });
 
-test("mapForeground enforces APCA/WCAG contrast floor for neutral text on elevated dark surfaces", () => {
+test("mapForeground enforces APCA/WCAG contrast floor for neutral and elevated-surface text", () => {
   const elevatedPill = [58, 62, 74]; // #3a3e4a elevated surface
   const mutedGray = color.parseColor("#6e6e73");
   const mapped = color.mapForeground(mutedGray, elevatedPill);
   assert.equal(mapped.changed, true);
   assert.ok(color.wcagContrast(mapped.rgb, elevatedPill) >= 4.5, `WCAG too low: ${color.wcagContrast(mapped.rgb, elevatedPill)}`);
   assert.ok(Math.abs(color.apcaLc(mapped.rgb, elevatedPill)) >= 55, `APCA too low: ${color.apcaLc(mapped.rgb, elevatedPill)}`);
+
+  // Even L >= 0.72 text (e.g. #a6a8ad or #7ca9ff) is lifted when explicit elevated surface fails contrast
+  const elevatedCard = [53, 57, 67]; // #353943
+  for (const hex of ["#a6a8ad", "#7ca9ff"]) {
+    const res = color.mapForeground(color.parseColor(hex), elevatedCard);
+    assert.equal(res.changed, true, `${hex} should lift on #353943`);
+    assert.ok(color.wcagContrast(res.rgb, elevatedCard) >= 4.5);
+    assert.ok(Math.abs(color.apcaLc(res.rgb, elevatedCard)) >= 55);
+  }
 });

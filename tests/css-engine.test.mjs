@@ -273,8 +273,9 @@ test("buildBaseCss(false) emits document dark base + non-destructive override ru
 
 test("buildBaseCss(true) emits ShadowRoot :host color-scheme + override rules without document html rules", () => {
   const css = cssEngine.buildBaseCss(true);
-  assert.match(css, /:host \{ color-scheme: dark; \}/);
+  assert.match(css, /:host \{ color-scheme: dark !important; \}/);
   assert.match(css, /\[data-sl-bg\] \{ background-color: var\(--sl-bg\) !important; \}/);
+  assert.match(css, /\[data-sl-bd-b\] \{ border-bottom-color: var\(--sl-bd-b\) !important; \}/);
   assert.match(css, /\[data-sl-svg-stroke\] \{ stroke: #e3e6ec !important; \}/);
   assert.doesNotMatch(css, /html\.sl-dark-active/);
 });
@@ -660,7 +661,7 @@ test("applyDynamicToRoot handles Document, cross-sheet vars, CORS map, ShadowRoo
   });
   const srRes = cssEngine.applyDynamicToRoot(sr, color);
   assert.equal(srRes.ruleCount, 1);
-  assert.ok(sr.querySelector("#" + cssEngine.BASE_STYLE_ID).textContent.includes(":host { color-scheme: dark; }"));
+  assert.ok(sr.querySelector("#" + cssEngine.BASE_STYLE_ID).textContent.includes(":host { color-scheme: dark !important; }"));
   assert.equal(shadowCard.getAttribute("data-sl-bg"), "1");
 
   // clearRoot strips styles & attributes cleanly
@@ -916,4 +917,79 @@ test("applyDynamicToRoot repositions styles to end of root and handles inline CS
   cssEngine.clearRoot(doc);
   assert.equal(inlineVarEl.style.getPropertyValue("--card-bg"), "#ffffff");
   assert.equal(inlineVarEl.style.getPropertyValue("--card-text"), "#111111");
+});
+
+test("rewriteCssText handles color-mix() with var(), gradient/triplet var() fallbacks, and light masked containers", () => {
+  const input = `
+    .mix { background-color: color-mix(in srgb, white 80%, var(--accent)); color: color-mix(in srgb, #000 80%, var(--ink)); }
+    .fb-grad { background: var(--hero-bg, linear-gradient(#ffffff, #f0f0f0)); }
+    .fb-rgb { background: rgba(var(--card-rgb, 255, 255, 255), 0.9); }
+    .hero-mask { mask-image: url("fade.svg"); background-color: #ffffff; }
+    .dark-icon-mask { mask-image: url("icon.svg"); background-color: #1d1d1f; }
+  `;
+  const res = cssEngine.rewriteCssText(input, color);
+  assert.ok(res.css.includes("color-mix(in srgb, #141519 80%, var(--accent))"), res.css);
+  assert.ok(res.css.includes("color-mix(in srgb, #e3e6ec 80%, var(--ink))"), res.css);
+  assert.ok(res.css.includes("linear-gradient(#141519, #21232a)"), res.css);
+  assert.ok(res.css.includes("rgba(var(--card-rgb, 20, 21, 25), 0.9)"), res.css);
+  assert.ok(res.css.includes(".hero-mask { background-color: #141519; }"), res.css);
+  assert.ok(res.css.includes(".dark-icon-mask { background-color: #cccfd4; }"), res.css);
+});
+
+test("applyComputedFallback avoids #141519-on-#141519 trap on unvisited white ancestors and checks all 4 border sides", () => {
+  const modalTitle = createMockElement("div", {
+    computed: { backgroundColor: "rgba(0, 0, 0, 0)", color: "rgb(238, 238, 238)" },
+    text: "Modal Title",
+  });
+  const modal = createMockElement("dialog", {
+    attrs: { open: "", role: "dialog" },
+    computed: { backgroundColor: "rgba(0, 0, 0, 0)" },
+    children: [modalTitle],
+  });
+  const whiteWrapper = createMockElement("div", {
+    computed: { backgroundColor: "rgb(255, 255, 255)" },
+    children: [modal],
+  });
+  const bottomDivider = createMockElement("li", {
+    computed: {
+      backgroundColor: "rgba(0, 0, 0, 0)",
+      borderBottomWidth: "1px",
+      borderBottomStyle: "solid",
+      borderBottomColor: "rgb(210, 210, 215)",
+    },
+  });
+  const doc = createMockDocument({ bodyChildren: [whiteWrapper, bottomDivider] });
+  cssEngine.applyComputedFallback(doc, color, { maxNodes: 500 });
+
+  // modalTitle must NOT get #141519 dark ink because whiteWrapper gets darkened to #141519!
+  assert.equal(whiteWrapper.getAttribute("data-sl-bg"), "1");
+  assert.equal(modalTitle.hasAttribute("data-sl-fg"), false);
+  // Bottom-only bright divider is darkened via per-side attribute
+  assert.equal(bottomDivider.getAttribute("data-sl-bd-b"), "1");
+  assert.equal(bottomDivider.hasAttribute("data-sl-bd"), false);
+});
+
+test("serializeStyleSheet recovers CSSOM pending-substitution loss and preserves <link media>", () => {
+  const styleOwner = createMockElement("style", {
+    textContent: ".pinned::after { background: linear-gradient(rgba(255,255,255,0), var(--bg, #fff)); background-repeat: no-repeat; }",
+  });
+  const corruptStyleSheet = {
+    href: null,
+    ownerNode: styleOwner,
+    media: { mediaText: "(min-width: 1120px)" },
+    cssRules: [{ cssText: ".pinned::after { background-image: ; background-color: ; background-repeat: no-repeat; }" }],
+  };
+  const rw = cssEngine.rewriteStyleSheet(corruptStyleSheet, color);
+  assert.ok(rw.css.includes("@media (min-width: 1120px)"), rw.css);
+  assert.ok(rw.css.includes("linear-gradient(rgba(20, 21, 25, 0), var(--bg, #141519))"), rw.css);
+
+  const corruptLinkSheet = {
+    href: "https://cdn.example.com/vector.css",
+    ownerNode: createMockElement("link"),
+    media: { mediaText: "screen" },
+    cssRules: [{ cssText: ".pinned::after { background-image: ; background-color: ; background-repeat: no-repeat; }" }],
+  };
+  const doc = createMockDocument({ styleSheets: [corruptLinkSheet] });
+  const pass1 = cssEngine.applyDynamicToRoot(doc, color);
+  assert.deepEqual(pass1.corsHrefs, ["https://cdn.example.com/vector.css"]);
 });

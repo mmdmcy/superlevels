@@ -101,6 +101,10 @@
     ["data-sl-fg", "--sl-fg"],
     ["data-sl-fg-fill", "--sl-fg"],
     ["data-sl-bd", "--sl-bd"],
+    ["data-sl-bd-t", "--sl-bd-t"],
+    ["data-sl-bd-r", "--sl-bd-r"],
+    ["data-sl-bd-b", "--sl-bd-b"],
+    ["data-sl-bd-l", "--sl-bd-l"],
     ["data-sl-bgi", "--sl-bgi"],
     ["data-sl-shadow", "--sl-shadow"],
   ];
@@ -111,6 +115,9 @@
   const fallbackAttrs = new WeakMap(); // Element -> Set<attrName>
   const inlineVarOriginals = new WeakMap(); // Element -> Map<propName, { value, priority }>
   const inlineImportantOriginals = new WeakMap(); // Element -> Map<propName, { value, priority }>
+  const rootVarContext = new WeakMap(); // Root -> { varRoles, activeCompanions }
+
+  const RE_PENDING_SUBST_CORRUPT = /(?:background-color|background-image|border-(?:top|right|bottom|left)-color)\s*:\s*;/i;
 
   const RE_RGB_SPACE_TRIPLET = /^\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*$/;
   const RE_RGB_COMMA_TRIPLET = /^\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*$/;
@@ -140,6 +147,10 @@
       "[data-sl-fg] { color: var(--sl-fg) !important; }",
       "[data-sl-fg-fill] { -webkit-text-fill-color: var(--sl-fg) !important; }",
       "[data-sl-bd] { border-color: var(--sl-bd) !important; }",
+      "[data-sl-bd-t] { border-top-color: var(--sl-bd-t) !important; }",
+      "[data-sl-bd-r] { border-right-color: var(--sl-bd-r) !important; }",
+      "[data-sl-bd-b] { border-bottom-color: var(--sl-bd-b) !important; }",
+      "[data-sl-bd-l] { border-left-color: var(--sl-bd-l) !important; }",
       "[data-sl-bgi] { background-image: var(--sl-bgi) !important; }",
       "[data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }",
       '[data-sl-media="invert-mono"] { filter: invert(1) hue-rotate(180deg) brightness(0.92) !important; }',
@@ -154,7 +165,7 @@
     ];
 
     if (isShadowRoot) {
-      return [":host { color-scheme: dark; }", ...shared].join("\n");
+      return [":host { color-scheme: dark !important; }", ...shared].join("\n");
     }
 
     const docRules = [
@@ -1056,6 +1067,12 @@
                 fallback = nested.value;
                 fallbackChanged = true;
               }
+            } else if (role === "bg" && /gradient\s*\(/i.test(fallback)) {
+              const gradFb = colorApi.transformGradient(fallback);
+              if (gradFb.changed) {
+                fallback = gradFb.css;
+                fallbackChanged = true;
+              }
             } else {
               const parsedFb = colorApi.parseColor(fallback);
               if (parsedFb && !parsedFb.isLightDark) {
@@ -1063,6 +1080,15 @@
                 if (mappedFb.changed) {
                   fallback = mappedFb.css;
                   fallbackChanged = true;
+                }
+              } else {
+                const tripletFb = parseRawRgbTriplet(fallback);
+                if (tripletFb) {
+                  const mappedFb = mapColorForRole(tripletFb.rgba, role, colorApi, refBgRgb);
+                  if (mappedFb.changed) {
+                    fallback = mappedFb.rgb[0] + tripletFb.sep + mappedFb.rgb[1] + tripletFb.sep + mappedFb.rgb[2];
+                    fallbackChanged = true;
+                  }
                 }
               }
             }
@@ -1248,8 +1274,57 @@
     return { changed: true, value: working };
   }
 
+  function rewriteColorMixWithVars(valueStr, role, activeCompanions, colorApi, refBgRgb) {
+    // Rewrite literal color stops inside color-mix(in <space>, <stop1>, <stop2>) while preserving var(...)
+    const m = /^color-mix\s*\(/i.exec(valueStr.trim());
+    if (!m) return { changed: false, value: valueStr };
+    const trimmed = valueStr.trim();
+    const open = trimmed.indexOf("(");
+    const close = findMatchingParen(trimmed, open);
+    if (close !== trimmed.length - 1) return { changed: false, value: valueStr };
+    const parts = splitTopLevelCommas(trimmed.slice(open + 1, close));
+    if (!parts || parts.length !== 3) return { changed: false, value: valueStr };
+
+    let changed = false;
+    const outParts = [parts[0]];
+    for (let p = 1; p <= 2; p++) {
+      const part = parts[p];
+      if (part.includes("var(")) {
+        const vr = rewriteVarReferences(part, role, activeCompanions, colorApi, refBgRgb);
+        outParts.push(vr.changed ? vr.value : part);
+        if (vr.changed) changed = true;
+        continue;
+      }
+      const items = splitTopLevelTokens(part);
+      if (!items || items.length === 0) {
+        outParts.push(part);
+        continue;
+      }
+      let out = part;
+      let offset = 0;
+      for (let t = 0; t < items.length; t++) {
+        const tok = items[t];
+        if (isLikelyNonColorToken(tok.text)) continue;
+        const parsed = colorApi.parseColor(tok.text);
+        if (!parsed || parsed.isLightDark || parsed.a <= 0.01) continue;
+        const mapped = mapColorForRole(parsed, role, colorApi, refBgRgb);
+        if (mapped.changed) {
+          out = out.slice(0, tok.start + offset) + mapped.css + out.slice(tok.end + offset);
+          offset += mapped.css.length - (tok.end - tok.start);
+          changed = true;
+        }
+      }
+      outParts.push(out);
+    }
+    if (!changed) return { changed: false, value: valueStr };
+    return { changed: true, value: trimmed.slice(0, open + 1) + outParts.join(",") + ")" };
+  }
+
   function rewriteSingleColorProp(valueStr, role, activeCompanions, colorApi, refBgRgb) {
     if (valueStr.includes("var(")) {
+      if (/^color-mix\s*\(/i.test(valueStr.trim())) {
+        return rewriteColorMixWithVars(valueStr, role, activeCompanions, colorApi, refBgRgb);
+      }
       return rewriteVarReferences(valueStr, role, activeCompanions, colorApi, refBgRgb);
     }
     const parsed = colorApi.parseColor(valueStr);
@@ -1372,15 +1447,31 @@
           res = { changed: true, value: "dark" };
         }
       } else if (prop === "background-color") {
-        res = rewriteSingleColorProp(decl.value, isMaskIcon ? "fg" : "bg", activeCompanions, colorApi, isMaskIcon ? null : undefined);
+        // Only treat mask-image background-color as icon ink when it is dark (L < 0.48);
+        // light masked surfaces (e.g. hero fade masks with background: #fff) still map as bg!
+        let useMaskFg = false;
+        if (isMaskIcon && !decl.value.includes("var(")) {
+          const pc = colorApi.parseColor(decl.value);
+          if (pc && !pc.isLightDark && pc.a > 0.2 && colorApi.rgbToOklch(pc.r, pc.g, pc.b)[0] < 0.48) {
+            useMaskFg = true;
+          }
+        }
+        res = rewriteSingleColorProp(decl.value, useMaskFg ? "fg" : "bg", activeCompanions, colorApi, useMaskFg ? null : undefined);
       } else if (prop === "background") {
-        res = isMaskIcon
-          ? rewriteTokenListColors(decl.value, "fg", activeCompanions, colorApi)
+        let useMaskFg = false;
+        if (isMaskIcon && !decl.value.includes("var(") && !/gradient\s*\(/i.test(decl.value)) {
+          const pc = colorApi.parseColor(decl.value.trim());
+          if (pc && !pc.isLightDark && pc.a > 0.2 && colorApi.rgbToOklch(pc.r, pc.g, pc.b)[0] < 0.48) {
+            useMaskFg = true;
+          }
+        }
+        res = useMaskFg
+          ? rewriteSingleColorProp(decl.value, "fg", activeCompanions, colorApi, null)
           : rewriteBackgroundShorthand(decl.value, activeCompanions, colorApi, baseUrl);
       } else if (prop === "background-image") {
         res = rewriteBackgroundImage(decl.value, activeCompanions, colorApi, baseUrl);
       } else if (FG_PROPS.has(prop)) {
-        if (prop === "color" && decl.value.trim().toLowerCase() === "initial") {
+        if ((prop === "color" || prop === "-webkit-text-fill-color") && decl.value.trim().toLowerCase() === "initial") {
           const refIsBright = refBgRgb && colorApi.rgbToOklch(refBgRgb[0], refBgRgb[1], refBgRgb[2])[0] > 0.65;
           if (!refIsBright) {
             res = { changed: true, value: colorApi.DARK_FG_HEX || "#e3e6ec" };
@@ -1477,15 +1568,28 @@
     return rewriteAst(ast, varRoles, activeCompanions, api, opts.baseUrl || null);
   }
 
+  function wrapSheetMedia(cssText, mediaText) {
+    if (!cssText || !mediaText) return cssText;
+    const norm = mediaText.trim().toLowerCase();
+    if (!norm || norm === "all" || norm === "screen" || norm === "screen, print" || norm === "print, screen") {
+      return cssText;
+    }
+    return "@media " + mediaText.trim() + " {\n" + cssText + "\n}";
+  }
+
   // --- StyleSheet Reading & Rewriting ---
   function serializeStyleSheet(sheet, corsHrefs) {
     const href = sheet && typeof sheet.href === "string" ? sheet.href : null;
     if (!sheet || sheet.disabled) {
-      return { text: "", corsBlocked: false, href };
+      return { text: "", corsBlocked: false, href, mediaText: "", needsRawFetch: false };
     }
+    let mediaText = "";
     try {
-      if (sheet.media && sheet.media.mediaText && isPrintOnlyMedia(sheet.media.mediaText)) {
-        return { text: "", corsBlocked: false, href };
+      if (sheet.media && sheet.media.mediaText) {
+        mediaText = String(sheet.media.mediaText).trim();
+        if (isPrintOnlyMedia(mediaText)) {
+          return { text: "", corsBlocked: false, href, mediaText, needsRawFetch: false };
+        }
       }
     } catch (_) {
       // Ignore media access issues
@@ -1495,10 +1599,10 @@
     try {
       rules = sheet.cssRules;
     } catch (_) {
-      return { text: "", corsBlocked: true, href };
+      return { text: "", corsBlocked: true, href, mediaText, needsRawFetch: false };
     }
     if (!rules || rules.length === 0) {
-      return { text: "", corsBlocked: false, href };
+      return { text: "", corsBlocked: false, href, mediaText, needsRawFetch: false };
     }
 
     const chunks = [];
@@ -1519,7 +1623,22 @@
         chunks.push(rule.cssText);
       }
     }
-    return { text: chunks.join("\n"), corsBlocked: false, href };
+    let joined = chunks.join("\n");
+    let needsRawFetch = false;
+
+    // Detect CSSOM pending-substitution shorthand serialization loss (e.g.
+    // `background: linear-gradient(..., var(--x)); background-repeat: no-repeat;`
+    // serializes as `background-image: ; background-color: ;` in Blink/Gecko CSSOM).
+    if (RE_PENDING_SUBST_CORRUPT.test(joined)) {
+      const owner = sheet.ownerNode;
+      if (owner && owner.tagName && owner.tagName.toUpperCase() === "STYLE" && typeof owner.textContent === "string" && owner.textContent.trim()) {
+        joined = owner.textContent;
+      } else if (href) {
+        needsRawFetch = true;
+      }
+    }
+
+    return { text: wrapSheetMedia(joined, mediaText), corsBlocked: false, href, mediaText, needsRawFetch };
   }
 
   function rewriteStyleSheet(sheet, colorApi, options) {
@@ -1576,7 +1695,6 @@
       if (!container) return null;
       container.appendChild(styleEl);
     } else if (keepAtEnd && container && typeof container.appendChild === "function") {
-      // Keep injected style after late-appended <link>/<style> elements in both <head> and <body>
       if (styleEl.parentNode !== container || styleEl.nextElementSibling != null) {
         container.appendChild(styleEl);
       }
@@ -1585,6 +1703,29 @@
       styleEl.textContent = cssText;
     }
     return styleEl;
+  }
+
+  function ensureOrderedRootStyles(root, isShadow) {
+    const container = isShadow ? root : root.documentElement || root.head;
+    let dynamicEl = findStyleEl(root, DYNAMIC_STYLE_ID);
+    let baseEl = findStyleEl(root, BASE_STYLE_ID);
+
+    // Avoid ping-pong detach/re-insert when [dynamicEl, baseEl] are already the final pair
+    const alreadyOrdered =
+      Boolean(dynamicEl && baseEl && container) &&
+      dynamicEl.parentNode === container &&
+      baseEl.parentNode === container &&
+      dynamicEl.nextElementSibling === baseEl &&
+      baseEl.nextElementSibling == null;
+
+    if (!alreadyOrdered) {
+      dynamicEl = ensureStyleEl(root, DYNAMIC_STYLE_ID, null, true);
+      baseEl = ensureStyleEl(root, BASE_STYLE_ID, buildBaseCss(isShadow), true);
+    } else {
+      const baseCss = buildBaseCss(isShadow);
+      if (baseEl.textContent !== baseCss) baseEl.textContent = baseCss;
+    }
+    return { dynamicEl, baseEl };
   }
 
   function astHasCascadeLayers(node) {
@@ -1646,18 +1787,17 @@
     const corsCssMap = opts.corsCssMap || null;
 
     // Keep DYNAMIC_STYLE_ID after all author <head>/<body> stylesheets, and BASE_STYLE_ID
-    // right after DYNAMIC_STYLE_ID so [data-sl-*] !important overrides always win while
-    // :where(html.sl-dark-active) keeps (0,0,0) specificity.
-    const dynamicEl = ensureStyleEl(root, DYNAMIC_STYLE_ID, null, true);
-    ensureStyleEl(root, BASE_STYLE_ID, buildBaseCss(isShadow), true);
+    // right after DYNAMIC_STYLE_ID without ping-pong DOM re-insertion when already ordered.
+    const { dynamicEl } = ensureOrderedRootStyles(root, isShadow);
 
     const corsHrefSet = new Set();
     const sources = []; // { ast, baseUrl }
     const seenCorsHrefs = new Set();
 
-    function addCorsCssRecursive(href, cssText, depth) {
+    function addCorsCssRecursive(href, cssText, depth, mediaText) {
       if (!cssText || depth > 4) return;
-      sources.push({ ast: parseCss(cssText), baseUrl: href });
+      const wrapped = mediaText ? wrapSheetMedia(cssText, mediaText) : cssText;
+      sources.push({ ast: parseCss(wrapped), baseUrl: href });
       const importUrls = extractImportUrls(cssText, href);
       for (let i = 0; i < importUrls.length; i++) {
         const impUrl = importUrls[i];
@@ -1665,7 +1805,7 @@
         seenCorsHrefs.add(impUrl);
         const impCss = getCorsCss(corsCssMap, impUrl);
         if (typeof impCss === "string") {
-          addCorsCssRecursive(impUrl, impCss, depth + 1);
+          addCorsCssRecursive(impUrl, impCss, depth + 1, "");
         } else {
           corsHrefSet.add(impUrl);
         }
@@ -1686,7 +1826,7 @@
           seenCorsHrefs.add(impHref);
           const impCss = getCorsCss(corsCssMap, impHref);
           if (typeof impCss === "string") {
-            addCorsCssRecursive(impHref, impCss, 1);
+            addCorsCssRecursive(impHref, impCss, 1, "");
           } else {
             corsHrefSet.add(impHref);
           }
@@ -1696,10 +1836,22 @@
             seenCorsHrefs.add(ser.href);
             const fetched = getCorsCss(corsCssMap, ser.href);
             if (typeof fetched === "string") {
-              addCorsCssRecursive(ser.href, fetched, 0);
+              addCorsCssRecursive(ser.href, fetched, 0, ser.mediaText);
             } else {
               corsHrefSet.add(ser.href);
             }
+          }
+        } else if (ser.needsRawFetch && ser.href) {
+          const fetched = getCorsCss(corsCssMap, ser.href);
+          if (typeof fetched === "string") {
+            seenCorsHrefs.add(ser.href);
+            addCorsCssRecursive(ser.href, fetched, 0, ser.mediaText);
+          } else {
+            if (!seenCorsHrefs.has(ser.href)) {
+              seenCorsHrefs.add(ser.href);
+              corsHrefSet.add(ser.href);
+            }
+            if (ser.text) sources.push({ ast: parseCss(ser.text), baseUrl: ser.href });
           }
         } else if (ser.text) {
           sources.push({ ast: parseCss(ser.text), baseUrl: ser.href });
@@ -1749,6 +1901,9 @@
       dynamicEl.textContent = finalCss;
     }
 
+    if (root && typeof root === "object") {
+      rootVarContext.set(root, { varRoles, activeCompanions });
+    }
     applyInlineStylesInRoot(root, api, varRoles, activeCompanions);
 
     return { corsHrefs: Array.from(corsHrefSet), ruleCount, hasCascadeLayers, cssChanged };
@@ -1914,19 +2069,44 @@
       }
     }
 
-    // 4. Border color
-    const borderRaw =
-      style.getPropertyValue("border-color") ||
-      style.getPropertyValue("border-top-color") ||
-      style.getPropertyValue("border-bottom-color") ||
-      style.getPropertyValue("border-left-color") ||
-      style.getPropertyValue("border-right-color") ||
-      "";
-    if (borderRaw) {
-      const bdRes = rewriteTokenListColors(borderRaw, "bd", null, api);
+    // 0b. Inline color-scheme: light -> dark
+    const inlineScheme = style.getPropertyValue("color-scheme") || "";
+    if (inlineScheme && /\blight\b/i.test(inlineScheme)) {
+      let origMap = inlineVarOriginals.get(el);
+      if (!origMap) { origMap = new Map(); inlineVarOriginals.set(el, origMap); }
+      if (!origMap.has("color-scheme")) {
+        origMap.set("color-scheme", {
+          value: inlineScheme,
+          priority: typeof style.getPropertyPriority === "function" ? style.getPropertyPriority("color-scheme") : "",
+        });
+      }
+      style.setProperty("color-scheme", "dark");
+      changedAny = true;
+    }
+
+    // 4. Border color (keep per-side borders isolated so CSS triangles / mixed borders are preserved)
+    const borderAll = style.getPropertyValue("border-color") || "";
+    if (borderAll) {
+      const bdRes = rewriteTokenListColors(borderAll, "bd", null, api);
       if (bdRes.changed) {
         setSlOverride(el, "data-sl-bd", "--sl-bd", bdRes.value, false);
         changedAny = true;
+      }
+    } else {
+      const sideSpecs = [
+        ["border-top-color", "data-sl-bd-t", "--sl-bd-t"],
+        ["border-right-color", "data-sl-bd-r", "--sl-bd-r"],
+        ["border-bottom-color", "data-sl-bd-b", "--sl-bd-b"],
+        ["border-left-color", "data-sl-bd-l", "--sl-bd-l"],
+      ];
+      for (let s = 0; s < sideSpecs.length; s++) {
+        const rawSide = style.getPropertyValue(sideSpecs[s][0]) || "";
+        if (!rawSide) continue;
+        const sideRes = rewriteTokenListColors(rawSide, "bd", null, api);
+        if (sideRes.changed) {
+          setSlOverride(el, sideSpecs[s][1], sideSpecs[s][2], sideRes.value, false);
+          changedAny = true;
+        }
       }
     }
 
@@ -1946,11 +2126,22 @@
   function applyInlineStylesInRoot(root, colorApi, varRoles, activeCompanions) {
     if (!root || typeof root.querySelectorAll !== "function") return 0;
     const api = resolveColorApi(colorApi);
+    let cachedCtx = null;
+    if (!varRoles && root && typeof root === "object") {
+      cachedCtx =
+        rootVarContext.get(root) ||
+        (typeof root.getRootNode === "function" && rootVarContext.get(root.getRootNode())) ||
+        (root.ownerDocument && rootVarContext.get(root.ownerDocument)) ||
+        null;
+    }
+    const vr = varRoles || (cachedCtx && cachedCtx.varRoles) || null;
+    const ac = activeCompanions || (cachedCtx && cachedCtx.activeCompanions) || null;
     let count = 0;
     try {
+      if (root.nodeType === 1 && applyInlineStylesToElement(root, api, vr, ac)) count++;
       const els = root.querySelectorAll("[style], [bgcolor], [color], [text]");
       for (let i = 0; i < els.length; i++) {
-        if (applyInlineStylesToElement(els[i], api, varRoles, activeCompanions)) count++;
+        if (applyInlineStylesToElement(els[i], api, vr, ac)) count++;
       }
     } catch (_) {
       // Ignore query failures
@@ -2083,8 +2274,8 @@
     const vpHeight = (win && typeof win.innerHeight === "number" && win.innerHeight) || 900;
     const vpWidth = (win && typeof win.innerWidth === "number" && win.innerWidth) || 1440;
 
-    // If revalidating mutated roots, strip stale fallback-only bg/fg on the explicit roots first
-    // so tab/class toggles (e.g. active pill -> inactive transparent tab) never keep stale overrides.
+    // If revalidating mutated roots, strip stale fallback-only bg/fg and escalated inline !important
+    // on the explicit roots first so tab/class toggles never keep stale overrides.
     if (opts.revalidateExisting && opts.roots && opts.roots.length > 0) {
       for (let i = 0; i < opts.roots.length; i++) {
         const rNode = opts.roots[i];
@@ -2092,6 +2283,10 @@
         if (isFallbackOwned(rNode, "data-sl-bg")) removeSlOverride(rNode, "data-sl-bg", "--sl-bg");
         if (isFallbackOwned(rNode, "data-sl-fg")) removeSlOverride(rNode, "data-sl-fg", "--sl-fg");
         if (isFallbackOwned(rNode, "data-sl-fg-fill")) removeSlOverride(rNode, "data-sl-fg-fill", "--sl-fg");
+        if (rNode.hasAttribute && rNode.hasAttribute("data-sl-esc")) {
+          rNode.removeAttribute("data-sl-esc");
+        }
+        restoreInlineMap(rNode, inlineImportantOriginals);
       }
     }
 
@@ -2100,6 +2295,7 @@
     const pendingBgi = new Map(); // el -> css string
     const pendingWrites = []; // { op: "set"|"remove", el, attr, varName, css }
     const fgVerifyQueue = []; // { el, css, bgRgb, isFill }
+    const bgVerifyQueue = []; // { el, css }
 
     let visited = 0;
     let adjusted = 0;
@@ -2159,34 +2355,46 @@
         localVisited++;
         let elAdjusted = false;
 
-        // 1. Bright background straggler (skip CSS mask-image icons where backgroundColor is the icon ink)
+        // 1. Bright background straggler (or dark CSS mask-image icon whose backgroundColor is icon ink)
         const maskImg = String(cs.maskImage || cs.webkitMaskImage || "").toLowerCase();
         const isMaskIconEl = maskImg.includes("url(") && maskImg !== "none";
         if (!el.hasAttribute("data-sl-bg") && cs.backgroundColor) {
           const bg = api.parseColor(cs.backgroundColor);
           if (bg && bg.a > 0.25) {
             const L = api.rgbToOklch(bg.r, bg.g, bg.b)[0];
-            if (isMaskIconEl) {
+            if (isMaskIconEl && L < 0.48) {
               // Dark monochrome CSS mask icon on dark surface -> lift backgroundColor as foreground ink
-              if (L < 0.48) {
-                const effParentBg = el.parentElement
-                  ? resolveEffectiveBgRgb(el.parentElement, getCS, api, pendingBg, pendingBgi)
-                  : api.DARK_BG_RGB || [20, 21, 25];
-                const parentL = api.rgbToOklch(effParentBg[0], effParentBg[1], effParentBg[2])[0];
-                if (parentL < 0.48) {
-                  const mapped = api.mapForeground(bg, effParentBg);
-                  if (mapped.changed) {
-                    pendingWrites.push({ op: "set", el, attr: "data-sl-bg", varName: "--sl-bg", css: mapped.css });
-                    elAdjusted = true;
-                  }
+              const effParentBg = el.parentElement
+                ? resolveEffectiveBgRgb(el.parentElement, getCS, api, pendingBg, pendingBgi)
+                : api.DARK_BG_RGB || [20, 21, 25];
+              const parentL = api.rgbToOklch(effParentBg[0], effParentBg[1], effParentBg[2])[0];
+              if (parentL < 0.48) {
+                const mapped = api.mapForeground(bg, effParentBg);
+                if (mapped.changed) {
+                  pendingWrites.push({ op: "set", el, attr: "data-sl-bg", varName: "--sl-bg", css: mapped.css });
+                  elAdjusted = true;
                 }
               }
-            } else if (L > 0.68) {
+            } else if (!isMaskIconEl && L > 0.68) {
               const mapped = api.mapBackground(bg);
               if (mapped.changed) {
                 pendingBg.set(el, { r: mapped.rgb[0], g: mapped.rgb[1], b: mapped.rgb[2], a: mapped.a });
                 pendingWrites.push({ op: "set", el, attr: "data-sl-bg", varName: "--sl-bg", css: mapped.css });
+                if (hasCascadeLayers) {
+                  bgVerifyQueue.push({ el, css: mapped.css });
+                }
                 elAdjusted = true;
+              }
+            } else if (isMaskIconEl && L > 0.68) {
+              // Large masked light container (e.g. hero fade mask with white bg): only darken if large, keep small light icons
+              const rect = typeof el.getBoundingClientRect === "function" ? el.getBoundingClientRect() : null;
+              if (rect && (rect.width > 128 || rect.height > 128)) {
+                const mapped = api.mapBackground(bg);
+                if (mapped.changed) {
+                  pendingBg.set(el, { r: mapped.rgb[0], g: mapped.rgb[1], b: mapped.rgb[2], a: mapped.a });
+                  pendingWrites.push({ op: "set", el, attr: "data-sl-bg", varName: "--sl-bg", css: mapped.css });
+                  elAdjusted = true;
+                }
               }
             }
           }
@@ -2202,19 +2410,35 @@
           }
         }
 
-        // 3. Bright border straggler
+        // 3. Bright border stragglers across all 4 sides (per-side overrides preserve CSS triangles)
         if (!el.hasAttribute("data-sl-bd")) {
-          const borderTopW = parseFloat(cs.borderTopWidth) || 0;
-          const borderTopStyle = cs.borderTopStyle || "";
-          if (borderTopW > 0 && borderTopStyle !== "none" && borderTopStyle !== "hidden" && cs.borderTopColor) {
-            const bd = api.parseColor(cs.borderTopColor);
-            if (bd && bd.a > 0.25) {
-              const bdL = api.rgbToOklch(bd.r, bd.g, bd.b)[0];
-              if (bdL > 0.78) {
-                const mapped = api.mapBorder(bd);
-                if (mapped.changed) {
-                  pendingWrites.push({ op: "set", el, attr: "data-sl-bd", varName: "--sl-bd", css: mapped.css });
-                  elAdjusted = true;
+          const borderSides = [
+            ["Top", "data-sl-bd-t", "--sl-bd-t"],
+            ["Right", "data-sl-bd-r", "--sl-bd-r"],
+            ["Bottom", "data-sl-bd-b", "--sl-bd-b"],
+            ["Left", "data-sl-bd-l", "--sl-bd-l"],
+          ];
+          for (let s = 0; s < borderSides.length; s++) {
+            const [side, attr, varName] = borderSides[s];
+            if (el.hasAttribute(attr)) continue;
+            const bw = parseFloat(cs["border" + side + "Width"]) || 0;
+            const bStyle = cs["border" + side + "Style"] || "";
+            const bCol = cs["border" + side + "Color"];
+            if (bw > 0 && bStyle !== "none" && bStyle !== "hidden" && bCol) {
+              const bd = api.parseColor(bCol);
+              if (bd && bd.a > 0.25) {
+                const bdL = api.rgbToOklch(bd.r, bd.g, bd.b)[0];
+                if (bdL > 0.78) {
+                  const mapped = api.mapBorder(bd);
+                  if (mapped.changed) {
+                    // Preserve backwards-compat data-sl-bd when only Top is present in mock DOMs
+                    if (side === "Top" && !cs.borderBottomWidth && !cs.borderLeftWidth && !cs.borderRightWidth) {
+                      pendingWrites.push({ op: "set", el, attr: "data-sl-bd", varName: "--sl-bd", css: mapped.css });
+                    } else {
+                      pendingWrites.push({ op: "set", el, attr, varName, css: mapped.css });
+                    }
+                    elAdjusted = true;
+                  }
                 }
               }
             }
@@ -2244,8 +2468,8 @@
             if (bgL < 0.48) {
               // Dark surface: catch dark-on-dark AND low-contrast mid-gray / dark chromatic text
               const needsFix = isDimmed
-                ? fgL < 0.45 && cr < 3.0
-                : fgL < 0.72 && (cr < 4.2 || lc < 50);
+                ? fgL < 0.58 && cr < 3.0
+                : fgL < 0.85 && (cr < 4.2 || lc < 50);
 
               if (needsFix) {
                 const mapped = api.mapForeground(fg, effBgRgb);
@@ -2261,20 +2485,44 @@
                 }
               }
             } else if (bgL > 0.68 && fgL > 0.60 && cr < 3.5) {
-              // Light-on-light guard (e.g. light text over a preserved bright badge/pill/surface)
-              if (isFallbackOwned(el, "data-sl-fg")) {
-                pendingWrites.push({ op: "remove", el, attr: "data-sl-fg", varName: "--sl-fg" });
-                if (isFallbackOwned(el, "data-sl-fg-fill")) {
-                  pendingWrites.push({ op: "remove", el, attr: "data-sl-fg-fill", varName: "--sl-fg" });
+              // Light-on-light guard: ONLY apply dark ink when the bright background itself is
+              // locked/preserved (never when an unvisited white ancestor will be darkened next,
+              // which would otherwise create #141519 text on #141519 background!).
+              let bgIsLockedBright = false;
+              let anc = el;
+              let ancSteps = 0;
+              while (anc && anc.nodeType === 1 && ancSteps < 16) {
+                ancSteps++;
+                if (anc.hasAttribute && anc.hasAttribute("data-sl-bg") && anc.style) {
+                  const slb = api.parseColor(anc.style.getPropertyValue("--sl-bg"));
+                  if (slb && slb.a > 0.5 && api.rgbToOklch(slb.r, slb.g, slb.b)[0] > 0.68) {
+                    bgIsLockedBright = true;
+                    break;
+                  }
                 }
-                elAdjusted = true;
-              } else {
-                const darkInk = api.DARK_BG_HEX || "#141519";
-                pendingWrites.push({ op: "set", el, attr: "data-sl-fg", varName: "--sl-fg", css: darkInk });
-                if (rawFill) {
-                  pendingWrites.push({ op: "set", el, attr: "data-sl-fg-fill", varName: "--sl-fg", css: darkInk });
+                const ancCs = anc === el ? cs : (() => { try { return getCS(anc); } catch (_) { return null; } })();
+                const ancBg = ancCs && ancCs.backgroundColor ? api.parseColor(ancCs.backgroundColor) : null;
+                if (ancBg && ancBg.a > 0.5) {
+                  if (!api.mapBackground(ancBg).changed) bgIsLockedBright = true;
+                  break;
                 }
-                elAdjusted = true;
+                anc = anc.parentElement;
+              }
+              if (bgIsLockedBright) {
+                if (isFallbackOwned(el, "data-sl-fg")) {
+                  pendingWrites.push({ op: "remove", el, attr: "data-sl-fg", varName: "--sl-fg" });
+                  if (isFallbackOwned(el, "data-sl-fg-fill")) {
+                    pendingWrites.push({ op: "remove", el, attr: "data-sl-fg-fill", varName: "--sl-fg" });
+                  }
+                  elAdjusted = true;
+                } else {
+                  const darkInk = api.DARK_BG_HEX || "#141519";
+                  pendingWrites.push({ op: "set", el, attr: "data-sl-fg", varName: "--sl-fg", css: darkInk });
+                  if (rawFill) {
+                    pendingWrites.push({ op: "set", el, attr: "data-sl-fg-fill", varName: "--sl-fg", css: darkInk });
+                  }
+                  elAdjusted = true;
+                }
               }
             }
           }
@@ -2284,8 +2532,7 @@
       }
     }
 
-    // Tiered walk: explicit roots first, then active modals/overlays completely, then main document.
-    // Separating tiers prevents <header>/<nav>/<footer> subtrees from starving open dialogs/modals.
+    // Tiered walk: explicit roots first, then active open dialogs/modals, then main document.
     if (opts.roots && opts.roots.length !== undefined) {
       processQueue(opts.roots, maxNodes);
     } else if (isShadowRootNode(root)) {
@@ -2293,12 +2540,10 @@
     } else if (root) {
       if (typeof root.querySelectorAll === "function") {
         try {
-          const modals = root.querySelectorAll(
-            'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="modal" i], [class*="overlay" i], [class*="drawer" i], [class*="popover" i]'
-          );
+          const modals = root.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
           if (modals.length > 0) {
             const modalRoots = [];
-            for (let i = 0; i < modals.length && i < 60; i++) modalRoots.push(modals[i]);
+            for (let i = 0; i < modals.length && i < 40; i++) modalRoots.push(modals[i]);
             processQueue(modalRoots, Math.max(400, Math.floor(maxNodes * 0.55)));
           }
         } catch (_) {}
@@ -2320,9 +2565,28 @@
     }
 
     // Post-flush verification ONLY when @layer rules exist: if a layered `!important` rule
-    // defeated unlayered `[data-sl-fg] !important`, escalate that specific element to inline `!important`
-    // (which beats every @layer !important per CSS Cascade Level 5) and record original for clean teardown.
-    if (hasCascadeLayers && fgVerifyQueue.length > 0) {
+    // defeated unlayered `[data-sl-fg]`/`[data-sl-bg] !important`, escalate that specific element
+    // to inline `!important` (which beats every @layer !important per CSS Cascade Level 5) and
+    // mark `data-sl-esc="1"` + record original for lossless teardown.
+    if (hasCascadeLayers && (fgVerifyQueue.length > 0 || bgVerifyQueue.length > 0)) {
+      for (let i = 0; i < bgVerifyQueue.length; i++) {
+        const item = bgVerifyQueue[i];
+        try {
+          const postBg = api.parseColor(getCS(item.el).backgroundColor);
+          if (postBg && postBg.a > 0.25 && api.rgbToOklch(postBg.r, postBg.g, postBg.b)[0] > 0.68 && item.el.style) {
+            let orig = inlineImportantOriginals.get(item.el);
+            if (!orig) { orig = new Map(); inlineImportantOriginals.set(item.el, orig); }
+            if (!orig.has("background-color")) {
+              orig.set("background-color", {
+                value: item.el.style.getPropertyValue("background-color"),
+                priority: typeof item.el.style.getPropertyPriority === "function" ? item.el.style.getPropertyPriority("background-color") : "",
+              });
+            }
+            item.el.setAttribute("data-sl-esc", "1");
+            item.el.style.setProperty("background-color", item.css, "important");
+          }
+        } catch (_) {}
+      }
       for (let i = 0; i < fgVerifyQueue.length; i++) {
         const item = fgVerifyQueue[i];
         try {
@@ -2341,6 +2605,7 @@
                   priority: typeof item.el.style.getPropertyPriority === "function" ? item.el.style.getPropertyPriority(prop) : "",
                 });
               }
+              item.el.setAttribute("data-sl-esc", "1");
               item.el.style.setProperty(prop, item.css, "important");
             }
           }
@@ -2366,18 +2631,22 @@
 
   function clearFallbackOverrides(root) {
     if (!root || typeof root.querySelectorAll !== "function") return;
-    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ");
+    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ") + ", [data-sl-esc]";
     try {
       const els = root.querySelectorAll(selector);
       for (let i = 0; i < els.length; i++) {
         const el = els[i];
         const owned = fallbackAttrs.get(el);
-        if (!owned || owned.size === 0) continue;
-        for (let j = 0; j < SL_ATTRS.length; j++) {
-          const [attr, varName] = SL_ATTRS[j];
-          if (owned.has(attr)) {
-            removeSlOverride(el, attr, varName);
+        if (owned && owned.size > 0) {
+          for (let j = 0; j < SL_ATTRS.length; j++) {
+            const [attr, varName] = SL_ATTRS[j];
+            if (owned.has(attr)) {
+              removeSlOverride(el, attr, varName);
+            }
           }
+        }
+        if (el.hasAttribute && el.hasAttribute("data-sl-esc")) {
+          el.removeAttribute("data-sl-esc");
         }
         restoreInlineMap(el, inlineImportantOriginals);
       }
@@ -2396,6 +2665,9 @@
         el.style.removeProperty(varName);
       }
     }
+    if (el.hasAttribute && el.hasAttribute("data-sl-esc")) {
+      el.removeAttribute("data-sl-esc");
+    }
     fallbackAttrs.delete(el);
     restoreInlineMap(el, inlineVarOriginals);
     restoreInlineMap(el, inlineImportantOriginals);
@@ -2403,6 +2675,7 @@
 
   function clearRoot(root) {
     if (!root) return;
+    if (typeof root === "object") rootVarContext.delete(root);
     const styleIds = [BASE_STYLE_ID, DYNAMIC_STYLE_ID, NATIVE_STYLE_ID];
     for (let i = 0; i < styleIds.length; i++) {
       const el = findStyleEl(root, styleIds[i]);
@@ -2413,7 +2686,7 @@
       }
     }
 
-    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ") + ", [style]";
+    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ") + ", [data-sl-esc], [style]";
     try {
       if (typeof root.querySelectorAll === "function") {
         const els = root.querySelectorAll(selector);
