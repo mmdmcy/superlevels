@@ -570,6 +570,7 @@ async function applyDark() {
       await chrome.storage.local.remove("darkmode_" + darkHost);
     }
   } else {
+    if (!darkHost) return;
     const siteKey = "darkmode_" + darkHost;
     await chrome.storage.local.set({ [siteKey]: enabled });
   }
@@ -1154,6 +1155,7 @@ const volumeReset = document.getElementById("volumeReset");
 let volumeTab = null;
 let volumeStorageKey = "";
 let volumeApplyTimer = null;
+let volumeApplySeq = 0;
 
 function updateVolumeLabel(percent) {
   volumeValue.textContent = `${percent}%`;
@@ -1190,10 +1192,12 @@ async function loadVolume() {
 
 async function applyVolume(percent, persist = true) {
   if (!volumeTab?.id || !volumeStorageKey) return;
+  const seq = ++volumeApplySeq;
   updateVolumeLabel(percent);
 
   if (persist) {
     await chrome.storage.local.set({ [volumeStorageKey]: percent });
+    if (seq !== volumeApplySeq) return;
   }
 
   try {
@@ -1202,6 +1206,7 @@ async function applyVolume(percent, persist = true) {
       tabId: volumeTab.id,
       percent,
     });
+    if (seq !== volumeApplySeq) return;
 
     if (captureResult?.supported) {
       if (captureResult.error) {
@@ -1220,6 +1225,7 @@ async function applyVolume(percent, persist = true) {
       type: "volume_set",
       percent,
     });
+    if (seq !== volumeApplySeq) return;
 
     if (!result?.ok) {
       showVolumeStatus(result?.error || "Could not process media on this page.", "err");
@@ -1235,6 +1241,7 @@ async function applyVolume(percent, persist = true) {
       showVolumeStatus(`Applied to ${result.boostedCount}/${result.mediaCount} ${noun}.`, "ok");
     }
   } catch (err) {
+    if (seq !== volumeApplySeq) return;
     showVolumeStatus(
       "Reload this tab after installing the extension, then try again.",
       "err",
@@ -1250,6 +1257,7 @@ volumeSlider.addEventListener("input", () => {
 });
 
 volumeReset.addEventListener("click", () => {
+  clearTimeout(volumeApplyTimer);
   volumeSlider.value = "100";
   applyVolume(100);
 });
