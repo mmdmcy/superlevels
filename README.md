@@ -2,16 +2,16 @@
 
 A compact, open-source browser extension that replaces several separate privacy and focus tools with one auditable package.
 
-This fork targets Firefox, Brave, Chromium, and Microsoft Edge. It intentionally uses the browser's default extension icon so the repo does not need PNG icon assets.
+This fork targets Firefox, Brave, Chromium, and Microsoft Edge.
 
 ## Privacy Hardening
 
-- Removed music recognition, ACRCloud upload code, stored ACR credentials, and the `tabCapture` permission.
+- Removed music recognition, ACRCloud upload code, and stored ACR credentials (`tabCapture` is retained only for local Chromium Volume Booster audio processing; nothing leaves the browser).
 - Removed Tab Cleaner runtime/UI and clears stale Tab Cleaner storage keys on install/startup.
 - Removed Google Search/Images injections, including Google Maps links and View Image.
 - Limited page access to `http://*/*` and `https://*/*` instead of `<all_urls>`.
 - Redacted redirect query-string values before showing or copying redirect chains.
-- Consolidated page injections into one guarded content script.
+- Separated page injections into a modular dark mode engine (`darkmode/`, all frames) and one guarded top-frame content script (`content.js`).
 
 ## Features
 
