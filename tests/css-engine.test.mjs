@@ -788,3 +788,132 @@ test("adoptedStyleSheets rules emit !important so <style> overrides constructabl
   assert.ok(dyn && dyn.textContent.includes("background-color: #141519 !important;"));
   assert.ok(dyn && dyn.textContent.includes("color: #d3d6dc !important;") || dyn.textContent.includes("!important;"));
 });
+
+test("rewriteCssText rewrites color-scheme: light, color: initial, mask-image icons, and unreferenced glyph/fill tokens", () => {
+  const input = `
+    :root {
+      --sk-glyph-gray: #1d1d1f;
+      --sk-fill: #ffffff;
+      --sk-fill-gray: #1d1d1f;
+    }
+    .light-zone { color-scheme: only light; color: initial; }
+    .icon-mask { background-color: #1d1d1f; mask-image: url("icon.svg"); }
+  `;
+  const res = cssEngine.rewriteCssText(input, color);
+  assert.ok(res.css.includes("--sk-glyph-gray: #cccfd4;"), res.css);
+  assert.ok(res.css.includes("--sk-fill: #141519;"), res.css);
+  assert.ok(!res.css.includes("--sk-fill-gray:"), "dark --sk-fill-gray should stay untouched");
+  assert.ok(res.css.includes("color-scheme: dark;"), res.css);
+  assert.ok(res.css.includes("color: #e3e6ec;"), res.css);
+  assert.ok(res.css.includes(".icon-mask { background-color: #cccfd4; }"), res.css);
+});
+
+test("applyComputedFallback enforces perceptual contrast for chromatic/muted text, -webkit-text-fill-color, mask icons, light-on-light, dark gradients, and clearFallbackOverrides", () => {
+  const blueLink = createMockElement("a", {
+    computed: { backgroundColor: "rgb(31, 33, 39)", color: "rgb(0, 102, 204)" },
+    text: "Apple link",
+  });
+  const webkitFillEl = createMockElement("div", {
+    computed: {
+      backgroundColor: "rgb(20, 21, 25)",
+      color: "rgb(255, 255, 255)",
+      webkitTextFillColor: "rgb(17, 17, 17)",
+      backgroundClip: "border-box",
+    },
+    text: "WebKit fill",
+  });
+  const clipGradEl = createMockElement("span", {
+    computed: {
+      backgroundColor: "rgba(0, 0, 0, 0)",
+      color: "rgb(255, 255, 255)",
+      webkitTextFillColor: "rgba(0, 0, 0, 0)",
+      backgroundClip: "text",
+    },
+    text: "Gradient text",
+  });
+  const maskIconEl = createMockElement("span", {
+    computed: {
+      backgroundColor: "rgb(29, 29, 31)",
+      maskImage: 'url("icon.svg")',
+    },
+  });
+  const lightOnLightEl = createMockElement("span", {
+    computed: {
+      backgroundColor: "rgb(245, 245, 245)",
+      color: "rgb(235, 235, 235)",
+    },
+    text: "White on white",
+  });
+  // Mark lightOnLightEl bg already locked (e.g. preserved light badge) so only fg guard runs
+  lightOnLightEl.setAttribute("data-sl-bg", "1");
+  lightOnLightEl.style.setProperty("--sl-bg", "#f5f5f5");
+
+  const darkGradText = createMockElement("div", {
+    computed: {
+      backgroundColor: "rgba(0, 0, 0, 0)",
+      backgroundImage: "linear-gradient(180deg, rgb(16, 18, 24), rgb(28, 31, 41))",
+      color: "rgb(22, 22, 22)",
+    },
+    text: "Dark on dark gradient",
+  });
+
+  const inlineEl = createMockElement("div", {
+    style: { "background-color": "#ffffff", color: "#111111" },
+  });
+
+  const doc = createMockDocument({
+    bodyChildren: [blueLink, webkitFillEl, clipGradEl, maskIconEl, lightOnLightEl, darkGradText, inlineEl],
+  });
+
+  cssEngine.applyInlineStylesInRoot(doc, color);
+  assert.equal(inlineEl.getAttribute("data-sl-bg"), "1");
+
+  cssEngine.applyComputedFallback(doc, color, {
+    roots: [blueLink, webkitFillEl, clipGradEl, maskIconEl, lightOnLightEl, darkGradText],
+  });
+
+  assert.equal(blueLink.getAttribute("data-sl-fg"), "1");
+  assert.equal(webkitFillEl.getAttribute("data-sl-fg"), "1");
+  assert.equal(webkitFillEl.getAttribute("data-sl-fg-fill"), "1");
+  assert.equal(clipGradEl.hasAttribute("data-sl-fg"), false);
+  assert.equal(clipGradEl.hasAttribute("data-sl-fg-fill"), false);
+  assert.equal(maskIconEl.getAttribute("data-sl-bg"), "1");
+  assert.ok(
+    color.rgbToOklch(...Object.values(color.parseColor(maskIconEl.style.getPropertyValue("--sl-bg"))).slice(0, 3))[0] > 0.7,
+    "mask icon should be lifted to light ink"
+  );
+  assert.equal(lightOnLightEl.getAttribute("data-sl-fg"), "1");
+  assert.equal(lightOnLightEl.style.getPropertyValue("--sl-fg"), "#141519");
+  assert.equal(darkGradText.getAttribute("data-sl-fg"), "1");
+
+  // clearFallbackOverrides strips fallback attrs without removing inline-style overrides
+  cssEngine.clearFallbackOverrides(doc);
+  assert.equal(blueLink.hasAttribute("data-sl-fg"), false);
+  assert.equal(webkitFillEl.hasAttribute("data-sl-fg-fill"), false);
+  assert.equal(inlineEl.getAttribute("data-sl-bg"), "1");
+});
+
+test("applyDynamicToRoot repositions styles to end of root and handles inline CSS custom properties", () => {
+  const inlineVarEl = createMockElement("div", {
+    style: { "--card-bg": "#ffffff", "--card-text": "#111111" },
+  });
+  // Make mock style iterable like CSSStyleDeclaration
+  const origStyle = inlineVarEl.style;
+  origStyle[0] = "--card-bg";
+  origStyle[1] = "--card-text";
+  origStyle.length = 2;
+
+  const doc = createMockDocument({
+    styleSheets: [{ href: null, cssRules: [{ cssText: ".c { background: var(--card-bg); color: var(--card-text); }" }] }],
+    bodyChildren: [inlineVarEl],
+  });
+
+  cssEngine.applyDynamicToRoot(doc, color);
+  assert.equal(inlineVarEl.style.getPropertyValue("--card-bg"), "#141519");
+  assert.equal(inlineVarEl.style.getPropertyValue("--card-text"), "#d2d5da");
+
+  // clearRoot restores original inline custom property values
+  cssEngine.clearRoot(doc);
+  assert.equal(inlineVarEl.style.getPropertyValue("--card-bg"), "#ffffff");
+  assert.equal(inlineVarEl.style.getPropertyValue("--card-text"), "#111111");
+});

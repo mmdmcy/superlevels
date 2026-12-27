@@ -459,21 +459,48 @@ function isAllowedDarkmodeFetchUrl(rawUrl, pageOrigin) {
   return true;
 }
 
-async function fetchBoundedBytes(url, maxBytes, incognito) {
+const DM_MAX_REDIRECTS = 3;
+
+async function fetchBoundedBytes(url, maxBytes, incognito, pageOrigin) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const resp = await fetch(url, {
-      credentials: "omit",
-      referrerPolicy: "no-referrer",
-      cache: incognito ? "no-store" : "force-cache",
-      redirect: "manual",
-      signal: controller.signal,
-    });
-    if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
-      return { ok: false, error: "blocked-redirect" };
+    let currentUrl = url;
+    let resp = null;
+    for (let hop = 0; hop <= DM_MAX_REDIRECTS; hop++) {
+      resp = await fetch(currentUrl, {
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        cache: incognito ? "no-store" : "force-cache",
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if (resp.type === "opaqueredirect") {
+        return { ok: false, error: "blocked-redirect" };
+      }
+      if (resp.status >= 300 && resp.status < 400) {
+        if (hop === DM_MAX_REDIRECTS) {
+          return { ok: false, error: "blocked-redirect" };
+        }
+        const locationHeader = resp.headers && resp.headers.get("location");
+        if (!locationHeader) {
+          return { ok: false, error: "blocked-redirect" };
+        }
+        let nextUrl;
+        try {
+          nextUrl = new URL(locationHeader, currentUrl).href;
+        } catch {
+          return { ok: false, error: "blocked-redirect" };
+        }
+        if (!isAllowedDarkmodeFetchUrl(nextUrl, pageOrigin || "")) {
+          return { ok: false, error: "blocked-redirect" };
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      break;
     }
-    if (!resp.ok) return { ok: false, status: resp.status || 0 };
+    if (!resp || !resp.ok) return { ok: false, status: (resp && resp.status) || 0 };
     const contentLength = Number(resp.headers.get("content-length") || 0);
     if (contentLength > maxBytes) {
       controller.abort();
@@ -530,7 +557,7 @@ async function handleDarkmodeFetchCss(msg, sender) {
     const cached = dmCacheGet(DM_CSS_CACHE, url);
     if (cached !== undefined) return { ok: true, css: cached, cached: true };
   }
-  const res = await fetchBoundedBytes(url, DM_CSS_MAX_BYTES, incognito);
+  const res = await fetchBoundedBytes(url, DM_CSS_MAX_BYTES, incognito, pageOrigin);
   if (!res.ok) return res;
   const css = new TextDecoder("utf-8", { fatal: false }).decode(res.buffer);
   if (!incognito) dmCacheSet(DM_CSS_CACHE, url, css, DM_CSS_CACHE_MAX);
@@ -552,7 +579,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
     if (cached !== undefined) return { ok: true, ...cached, cached: true };
   }
 
-  const res = await fetchBoundedBytes(url, DM_IMG_MAX_BYTES, incognito);
+  const res = await fetchBoundedBytes(url, DM_IMG_MAX_BYTES, incognito, pageOrigin);
   if (!res.ok) return res;
 
   // SVG assets: classify directly from XML markup without OffscreenCanvas raster quirks

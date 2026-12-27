@@ -48,9 +48,17 @@
   let curtainTimer = 0;
   let evaluateTimer = 0;
   let mutationTimer = 0;
+  let scrollTimer = 0;
+  let scrollListenerBound = false;
   let mutationBurstCount = 0;
   let mutationBurstReset = 0;
+  let hasCascadeLayers = false;
   let isApplying = false;
+
+  const MAX_DIRTY_ROOTS = 80;
+  const pendingDirtyRoots = new Set();
+  let pendingDirtyOverflow = false;
+  let pendingDirtyAttrChange = false;
 
   let headObserver = null;
   let rootAttrObserver = null;
@@ -104,9 +112,10 @@
 
   const MAX_CORS_CSS_ENTRIES = 48;
   const MAX_CORS_FAILED_ENTRIES = 128;
+  const MAX_CORS_RETRIES = 2;
   const corsCssMap = new Map();
   const corsPending = new Set();
-  const corsFailed = new Set();
+  const corsFailures = new Map(); // href -> failure count
 
   // ═══════════════════════════════════
   //  Privacy-safe FOUC curtain (document_start)
@@ -329,7 +338,9 @@
 
     let launched = 0;
     for (const href of hrefs) {
-      if (!href || corsCssMap.has(href) || corsPending.has(href) || corsFailed.has(href)) continue;
+      if (!href || corsCssMap.has(href) || corsPending.has(href)) continue;
+      const failCount = corsFailures.get(href) || 0;
+      if (failCount >= MAX_CORS_RETRIES) continue;
       if (launched >= 16) break;
       launched++;
       corsPending.add(href);
@@ -338,11 +349,22 @@
           { type: "darkmode_fetch_css", url: href, pageOrigin: location.origin },
           (resp) => {
             corsPending.delete(href);
-            if (chrome.runtime?.lastError || !resp || !resp.ok || typeof resp.css !== "string") {
-              if (corsFailed.size >= MAX_CORS_FAILED_ENTRIES) corsFailed.clear();
-              corsFailed.add(href);
+            const lastErr = chrome.runtime?.lastError;
+            if (lastErr || !resp || !resp.ok || typeof resp.css !== "string") {
+              if (corsFailures.size >= MAX_CORS_FAILED_ENTRIES) corsFailures.clear();
+              const nextFails = (corsFailures.get(href) || 0) + 1;
+              corsFailures.set(href, nextFails);
+              // Allow one retry on transient failures (e.g. MV3 service worker waking up)
+              if (nextFails < MAX_CORS_RETRIES) {
+                setTimeout(() => {
+                  if (darkEnabled && strategy === "auto" && !corsCssMap.has(href)) {
+                    requestCorsStylesheets([href]);
+                  }
+                }, 1200);
+              }
               return;
             }
+            corsFailures.delete(href);
             if (corsCssMap.size >= MAX_CORS_CSS_ENTRIES) {
               const oldest = corsCssMap.keys().next().value;
               corsCssMap.delete(oldest);
@@ -353,8 +375,8 @@
         );
       } catch {
         corsPending.delete(href);
-        if (corsFailed.size >= MAX_CORS_FAILED_ENTRIES) corsFailed.clear();
-        corsFailed.add(href);
+        if (corsFailures.size >= MAX_CORS_FAILED_ENTRIES) corsFailures.clear();
+        corsFailures.set(href, (corsFailures.get(href) || 0) + 1);
       }
     }
   }
@@ -513,15 +535,19 @@
   // ═══════════════════════════════════
   function ensureMinimalAttributeStyle() {
     let style = document.getElementById(cssEngine.BASE_STYLE_ID);
+    const container = document.documentElement || document.head;
     if (!style) {
       style = document.createElement("style");
       style.id = cssEngine.BASE_STYLE_ID;
       style.setAttribute("data-sl-internal", "1");
-      (document.head || document.documentElement).appendChild(style);
+      if (container) container.appendChild(style);
+    } else if (container && (style.parentNode !== container || style.nextElementSibling != null)) {
+      container.appendChild(style);
     }
     style.textContent = `
       [data-sl-bg] { background-color: var(--sl-bg) !important; }
       [data-sl-fg] { color: var(--sl-fg) !important; }
+      [data-sl-fg-fill] { -webkit-text-fill-color: var(--sl-fg) !important; }
       [data-sl-bd] { border-color: var(--sl-bd) !important; }
       [data-sl-bgi] { background-image: var(--sl-bgi) !important; }
       [data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }
@@ -653,11 +679,17 @@
       document.documentElement.classList.add("sl-dark-active");
 
       const result = cssEngine.applyDynamicToRoot(document, color, { corsCssMap });
+      hasCascadeLayers = Boolean(result.hasCascadeLayers);
       if (result.corsHrefs && result.corsHrefs.length) {
         requestCorsStylesheets(result.corsHrefs);
       }
+      // When the dynamic stylesheet changed (e.g. newly arrived CORS sheets), clear stale
+      // pre-CORS fallback attributes so clean rewritten CSS rules take over natively.
+      if (result.cssChanged && typeof cssEngine.clearFallbackOverrides === "function") {
+        cssEngine.clearFallbackOverrides(document);
+      }
 
-      cssEngine.applyComputedFallback(document, color, { maxNodes: 2400 });
+      cssEngine.applyComputedFallback(document, color, { maxNodes: 3500, hasCascadeLayers });
       media.processMediaInRoot(document, { colorApi: color });
       processAllShadowRoots();
 
@@ -678,7 +710,19 @@
     }, delayMs);
   }
 
-  // Incremental pass for dynamically added DOM nodes (infinite scroll, modals, lazy images)
+  function queueDirtyRoot(node, isAttrChange) {
+    if (!node || node.nodeType !== 1) return;
+    if (isAttrChange) pendingDirtyAttrChange = true;
+    if (pendingDirtyOverflow) return;
+    if (pendingDirtyRoots.size >= MAX_DIRTY_ROOTS) {
+      pendingDirtyOverflow = true;
+      pendingDirtyRoots.clear();
+      return;
+    }
+    pendingDirtyRoots.add(node);
+  }
+
+  // Incremental pass for dynamically added DOM nodes (infinite scroll, modals, tabs, lazy images)
   function runIncrementalPass() {
     if (isApplying || !darkEnabled || strategy !== "auto" || !document.body) return;
     const now = Date.now();
@@ -687,19 +731,41 @@
       mutationBurstReset = now + 10000;
     }
     mutationBurstCount++;
-    if (mutationBurstCount > 60) return; // Backoff against runaway DOM thrashing
+
+    const dirtyRoots = !pendingDirtyOverflow && pendingDirtyRoots.size > 0
+      ? Array.from(pendingDirtyRoots).filter((n) => n && n.isConnected)
+      : null;
+    const hadAttrChange = pendingDirtyAttrChange;
+    pendingDirtyRoots.clear();
+    pendingDirtyOverflow = false;
+    pendingDirtyAttrChange = false;
 
     isApplying = true;
     try {
       if (modeApplied === "dynamic") {
         cssEngine.applyInlineStylesInRoot(document, color);
-        cssEngine.applyComputedFallback(document, color, { maxNodes: 1200 });
+        if (dirtyRoots && dirtyRoots.length > 0) {
+          cssEngine.applyComputedFallback(document, color, {
+            roots: dirtyRoots,
+            maxNodes: 2000,
+            revalidateExisting: hadAttrChange,
+            hasCascadeLayers,
+          });
+          // Also ensure any open modal / viewport overlays are covered
+          cssEngine.applyComputedFallback(document, color, {
+            maxNodes: 1200,
+            viewportOnly: true,
+            hasCascadeLayers,
+          });
+        } else {
+          cssEngine.applyComputedFallback(document, color, { maxNodes: 2400, hasCascadeLayers });
+        }
         media.processMediaInRoot(document, { colorApi: color });
       } else if (modeApplied === "dark-untouched" || modeApplied === "dark-islands") {
         const islands = detect.findLightIslands(document, color);
         if (islands.length > 0) {
           ensureMinimalAttributeStyle();
-          cssEngine.applyComputedFallback(document, color, { roots: islands, maxNodes: 250 });
+          cssEngine.applyComputedFallback(document, color, { roots: islands, maxNodes: 400 });
           for (const island of islands) media.processMediaInRoot(island, { colorApi: color });
           modeApplied = "dark-islands";
         }
@@ -713,10 +779,31 @@
 
   function scheduleMutationPass() {
     if (mutationTimer) return;
+    // Coalesce high-frequency animation bursts into a slower trailing pass instead of dropping updates
+    const delay = mutationBurstCount > 40 ? 450 : 120;
     mutationTimer = setTimeout(() => {
       mutationTimer = 0;
       runIncrementalPass();
-    }, 120);
+    }, delay);
+  }
+
+  function onScrollSweep() {
+    if (scrollTimer || isApplying || !darkEnabled || strategy !== "auto" || modeApplied !== "dynamic") return;
+    scrollTimer = setTimeout(() => {
+      scrollTimer = 0;
+      if (isApplying || !darkEnabled || strategy !== "auto" || modeApplied !== "dynamic" || !document.body) return;
+      isApplying = true;
+      try {
+        cssEngine.applyComputedFallback(document, color, {
+          maxNodes: 1500,
+          viewportOnly: true,
+          hasCascadeLayers,
+        });
+      } finally {
+        drainObservers();
+        isApplying = false;
+      }
+    }, 240);
   }
 
   // ═══════════════════════════════════
@@ -736,6 +823,10 @@
         try { obs.disconnect(); } catch {}
       }
       shadowObservers.clear();
+      if (scrollListenerBound) {
+        window.removeEventListener("scroll", onScrollSweep);
+        scrollListenerBound = false;
+      }
       if (evaluateTimer) {
         clearTimeout(evaluateTimer);
         evaluateTimer = 0;
@@ -744,22 +835,44 @@
         clearTimeout(mutationTimer);
         mutationTimer = 0;
       }
+      if (scrollTimer) {
+        clearTimeout(scrollTimer);
+        scrollTimer = 0;
+      }
+      pendingDirtyRoots.clear();
+      pendingDirtyOverflow = false;
+      pendingDirtyAttrChange = false;
       return;
     }
 
-    // 1. Watch <head> for new/changed <style>, <link rel="stylesheet">, <meta name="color-scheme">
+    if (!scrollListenerBound) {
+      window.addEventListener("scroll", onScrollSweep, { passive: true });
+      scrollListenerBound = true;
+    }
+
+    // 1. Watch <head> for new/changed <style>, <link rel="stylesheet"> (including preload -> stylesheet flips), <meta>
     if (!headObserver && document.head) {
       headObserver = new MutationObserver((mutations) => {
         if (isApplying) return;
         let relevant = false;
         for (const m of mutations) {
+          if (m.type === "attributes") {
+            const target = m.target;
+            if (target && target.nodeType === 1 && target.tagName === "LINK") {
+              relevant = true;
+              if (/(?:^|\s)stylesheet(?:\s|$)/i.test(target.rel || "")) {
+                target.addEventListener("load", () => scheduleEvaluate(40), { once: true });
+              }
+            }
+            continue;
+          }
           for (const node of [...m.addedNodes, ...m.removedNodes]) {
             if (node.nodeType !== 1) continue;
             if (node.id && node.id.startsWith("superlevels-")) continue;
             const tag = node.tagName;
             if (tag === "STYLE" || tag === "LINK" || tag === "META") {
               relevant = true;
-              if (tag === "LINK" && node.rel === "stylesheet") {
+              if (tag === "LINK" && /(?:^|\s)stylesheet(?:\s|$)/i.test(node.rel || "")) {
                 node.addEventListener("load", () => scheduleEvaluate(40), { once: true });
               }
             }
@@ -778,6 +891,8 @@
         childList: true,
         subtree: true,
         characterData: true,
+        attributes: true,
+        attributeFilter: ["rel", "href", "media", "disabled"],
       });
     }
 
@@ -820,7 +935,7 @@
       }
     }
 
-    // 3. Watch body subtree for dynamically loaded content, images, shadow hosts, style tags
+    // 3. Watch body subtree for dynamically loaded content, modals/tab toggles, images, shadow hosts, style tags
     if (!bodyObserver && document.body) {
       bodyObserver = new MutationObserver((mutations) => {
         if (isApplying) return;
@@ -829,16 +944,23 @@
         for (const m of mutations) {
           if (m.type === "attributes") {
             const el = m.target;
+            if (!el || el.nodeType !== 1) continue;
             if (el.id && el.id.startsWith("superlevels-")) continue;
-            if (m.attributeName === "style") hasContent = true;
+            if (el === document.body) continue;
+            hasContent = true;
+            queueDirtyRoot(el, true);
           } else {
             for (const node of m.addedNodes) {
               if (node.nodeType !== 1) continue;
               if (node.id && node.id.startsWith("superlevels-")) continue;
               if (node.tagName === "STYLE" || node.tagName === "LINK") {
                 hasStyleTag = true;
+                if (node.tagName === "LINK" && /(?:^|\s)stylesheet(?:\s|$)/i.test(node.rel || "")) {
+                  node.addEventListener("load", () => scheduleEvaluate(40), { once: true });
+                }
               } else {
                 hasContent = true;
+                queueDirtyRoot(node, false);
               }
             }
           }
@@ -850,7 +972,7 @@
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["style"],
+        attributeFilter: ["style", "class", "hidden", "aria-hidden", "open", "aria-selected", "aria-expanded"],
       });
     }
   }

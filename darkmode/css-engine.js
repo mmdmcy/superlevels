@@ -99,10 +99,18 @@
   const SL_ATTRS = [
     ["data-sl-bg", "--sl-bg"],
     ["data-sl-fg", "--sl-fg"],
+    ["data-sl-fg-fill", "--sl-fg"],
     ["data-sl-bd", "--sl-bd"],
     ["data-sl-bgi", "--sl-bgi"],
     ["data-sl-shadow", "--sl-shadow"],
   ];
+
+  // Track fallback-applied attributes separately from inline-style attributes so
+  // fresh stylesheet passes can clear stale fallback overrides cleanly, and track
+  // any restored inline custom props or @layer !important escape-hatch overrides.
+  const fallbackAttrs = new WeakMap(); // Element -> Set<attrName>
+  const inlineVarOriginals = new WeakMap(); // Element -> Map<propName, { value, priority }>
+  const inlineImportantOriginals = new WeakMap(); // Element -> Map<propName, { value, priority }>
 
   const RE_RGB_SPACE_TRIPLET = /^\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*$/;
   const RE_RGB_COMMA_TRIPLET = /^\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*$/;
@@ -111,8 +119,9 @@
 
   const RE_VAR_SHADOW_NAME = /(?:^--|-)(?:shadow)(?:-|$|\d)/i;
   const RE_VAR_BD_NAME = /(?:^--|-)(?:border|divider|separator|outline|ring|rule|stroke)(?:-|$|\d)/i;
-  const RE_VAR_FG_NAME = /(?:^--|-)(?:fg|foreground|text|ink|link|heading|title|label|caption|placeholder|caret)(?:-|$|\d)/i;
+  const RE_VAR_FG_NAME = /(?:^--|-)(?:fg|foreground|text|ink|link|heading|title|label|caption|placeholder|caret|glyph|copy|icon)(?:-|$|\d)/i;
   const RE_VAR_BG_NAME = /(?:^--|-)(?:bg|background|surface|card|panel|canvas|paper|sheet|modal|dialog|drawer|popover|tooltip|backdrop|overlay|well|plate|chrome)(?:-|$|\d)/i;
+  const RE_VAR_FILL_NAME = /(?:^--|-)(?:fill)(?:-|$|\d)/i;
   const RE_VAR_BG_SUFFIX = /-(?:bg|background)(?:-\d+|\d*)$/i;
   const RE_VAR_RGB_NAME = /(?:^--|-)(?:rgb)(?:-|$|\d)/i;
 
@@ -129,6 +138,7 @@
     const shared = [
       "[data-sl-bg] { background-color: var(--sl-bg) !important; }",
       "[data-sl-fg] { color: var(--sl-fg) !important; }",
+      "[data-sl-fg-fill] { -webkit-text-fill-color: var(--sl-fg) !important; }",
       "[data-sl-bd] { border-color: var(--sl-bd) !important; }",
       "[data-sl-bgi] { background-image: var(--sl-bgi) !important; }",
       "[data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }",
@@ -1270,9 +1280,21 @@
     return { changed, value: working };
   }
 
+  function hasMaskImageUrl(declarations) {
+    for (let i = 0; i < declarations.length; i++) {
+      const p = declarations[i].prop;
+      if (p === "mask-image" || p === "-webkit-mask-image" || p === "mask" || p === "-webkit-mask") {
+        const v = declarations[i].value.toLowerCase();
+        if (v.includes("url(") && !v.startsWith("none")) return true;
+      }
+    }
+    return false;
+  }
+
   function rewriteDeclarations(declarations, varRoles, activeCompanions, colorApi, baseUrl, forceImportant) {
     const out = [];
     const refBgRgb = extractRuleMappedBgRgb(declarations, colorApi);
+    const isMaskIcon = hasMaskImageUrl(declarations);
 
     for (let i = 0; i < declarations.length; i++) {
       const decl = declarations[i];
@@ -1283,7 +1305,14 @@
         const roles = entry && entry.roles.size > 0 ? Array.from(entry.roles) : [];
 
         if (roles.length === 0) {
-          const inferred = inferRoleFromVarName(decl.prop);
+          let inferred = inferRoleFromVarName(decl.prop);
+          if (!inferred && RE_VAR_FILL_NAME.test(decl.prop) && !decl.value.includes("var(")) {
+            const parsedFill = colorApi.parseColor(decl.value);
+            if (parsedFill && !parsedFill.isLightDark && parsedFill.a > 0.2) {
+              const fillL = colorApi.rgbToOklch(parsedFill.r, parsedFill.g, parsedFill.b)[0];
+              if (fillL > 0.68) inferred = "bg";
+            }
+          }
           if (inferred) {
             if (decl.value.includes("var(")) {
               const vr = rewriteVarReferences(decl.value, inferred, activeCompanions, colorApi);
@@ -1337,14 +1366,28 @@
       const prop = decl.prop;
       let res = null;
 
-      if (prop === "background-color") {
-        res = rewriteSingleColorProp(decl.value, "bg", activeCompanions, colorApi);
+      if (prop === "color-scheme") {
+        // Author `color-scheme: light` / `only light` breaks light-dark() and system colors (CanvasText -> #000)
+        if (/\blight\b/i.test(decl.value)) {
+          res = { changed: true, value: "dark" };
+        }
+      } else if (prop === "background-color") {
+        res = rewriteSingleColorProp(decl.value, isMaskIcon ? "fg" : "bg", activeCompanions, colorApi, isMaskIcon ? null : undefined);
       } else if (prop === "background") {
-        res = rewriteBackgroundShorthand(decl.value, activeCompanions, colorApi, baseUrl);
+        res = isMaskIcon
+          ? rewriteTokenListColors(decl.value, "fg", activeCompanions, colorApi)
+          : rewriteBackgroundShorthand(decl.value, activeCompanions, colorApi, baseUrl);
       } else if (prop === "background-image") {
         res = rewriteBackgroundImage(decl.value, activeCompanions, colorApi, baseUrl);
       } else if (FG_PROPS.has(prop)) {
-        res = rewriteSingleColorProp(decl.value, "fg", activeCompanions, colorApi, refBgRgb);
+        if (prop === "color" && decl.value.trim().toLowerCase() === "initial") {
+          const refIsBright = refBgRgb && colorApi.rgbToOklch(refBgRgb[0], refBgRgb[1], refBgRgb[2])[0] > 0.65;
+          if (!refIsBright) {
+            res = { changed: true, value: colorApi.DARK_FG_HEX || "#e3e6ec" };
+          }
+        } else {
+          res = rewriteSingleColorProp(decl.value, "fg", activeCompanions, colorApi, refBgRgb);
+        }
       } else if (BORDER_PROPS.has(prop)) {
         res = rewriteTokenListColors(decl.value, "bd", activeCompanions, colorApi);
       } else if (OUTLINE_PROPS.has(prop)) {
@@ -1521,7 +1564,8 @@
     return null;
   }
 
-  function ensureStyleEl(root, id, cssText) {
+  function ensureStyleEl(root, id, cssText, keepAtEnd) {
+    const container = isShadowRootNode(root) ? root : root.documentElement || root.head;
     let styleEl = findStyleEl(root, id);
     if (!styleEl) {
       const doc = getRootDocument(root);
@@ -1529,14 +1573,28 @@
       styleEl = doc.createElement("style");
       styleEl.id = id;
       styleEl.setAttribute("data-superlevels", "1");
-      const container = isShadowRootNode(root) ? root : root.head || root.documentElement;
       if (!container) return null;
       container.appendChild(styleEl);
+    } else if (keepAtEnd && container && typeof container.appendChild === "function") {
+      // Keep injected style after late-appended <link>/<style> elements in both <head> and <body>
+      if (styleEl.parentNode !== container || styleEl.nextElementSibling != null) {
+        container.appendChild(styleEl);
+      }
     }
     if (typeof cssText === "string" && styleEl.textContent !== cssText) {
       styleEl.textContent = cssText;
     }
     return styleEl;
+  }
+
+  function astHasCascadeLayers(node) {
+    if (!node || !node.children) return false;
+    for (let i = 0; i < node.children.length; i++) {
+      const ch = node.children[i];
+      if (ch.name === "layer") return true;
+      if (ch.children && astHasCascadeLayers(ch)) return true;
+    }
+    return false;
   }
 
   function getCorsCss(corsCssMap, href) {
@@ -1587,8 +1645,11 @@
     const isShadow = isShadowRootNode(root);
     const corsCssMap = opts.corsCssMap || null;
 
-    ensureStyleEl(root, BASE_STYLE_ID, buildBaseCss(isShadow));
-    const dynamicEl = ensureStyleEl(root, DYNAMIC_STYLE_ID, null);
+    // Keep DYNAMIC_STYLE_ID after all author <head>/<body> stylesheets, and BASE_STYLE_ID
+    // right after DYNAMIC_STYLE_ID so [data-sl-*] !important overrides always win while
+    // :where(html.sl-dark-active) keeps (0,0,0) specificity.
+    const dynamicEl = ensureStyleEl(root, DYNAMIC_STYLE_ID, null, true);
+    ensureStyleEl(root, BASE_STYLE_ID, buildBaseCss(isShadow), true);
 
     const corsHrefSet = new Set();
     const sources = []; // { ast, baseUrl }
@@ -1660,9 +1721,13 @@
     // Combined Pass 1 across all sheets in this root
     const varRoles = new Map();
     const astList = [];
+    let hasCascadeLayers = false;
     for (let i = 0; i < sources.length; i++) {
       astList.push(sources[i].ast);
       scanAstForRoles(sources[i].ast, varRoles);
+      if (!hasCascadeLayers && astHasCascadeLayers(sources[i].ast)) {
+        hasCascadeLayers = true;
+      }
     }
     propagateAliasRoles(varRoles);
     const activeCompanions = collectActiveCompanions(astList, varRoles, api);
@@ -1679,26 +1744,54 @@
     }
 
     const finalCss = chunks.join("\n");
-    if (dynamicEl && dynamicEl.textContent !== finalCss) {
+    const cssChanged = Boolean(dynamicEl && dynamicEl.textContent !== finalCss);
+    if (dynamicEl && cssChanged) {
       dynamicEl.textContent = finalCss;
     }
 
-    applyInlineStylesInRoot(root, api);
+    applyInlineStylesInRoot(root, api, varRoles, activeCompanions);
 
-    return { corsHrefs: Array.from(corsHrefSet), ruleCount };
+    return { corsHrefs: Array.from(corsHrefSet), ruleCount, hasCascadeLayers, cssChanged };
   }
 
   // --- Inline Style & Legacy Attribute Rewriting ---
-  function setSlOverride(el, attr, varName, cssVal) {
+  function setSlOverride(el, attr, varName, cssVal, isFallback) {
     if (el.getAttribute(attr) !== "1") {
       el.setAttribute(attr, "1");
     }
     if (el.style.getPropertyValue(varName) !== cssVal) {
       el.style.setProperty(varName, cssVal);
     }
+    if (isFallback) {
+      let set = fallbackAttrs.get(el);
+      if (!set) {
+        set = new Set();
+        fallbackAttrs.set(el, set);
+      }
+      set.add(attr);
+    } else {
+      const set = fallbackAttrs.get(el);
+      if (set) set.delete(attr);
+    }
   }
 
-  function applyInlineStylesToElement(el, colorApi) {
+  function removeSlOverride(el, attr, varName) {
+    if (el.hasAttribute && el.hasAttribute(attr)) {
+      el.removeAttribute(attr);
+    }
+    const set = fallbackAttrs.get(el);
+    if (set) set.delete(attr);
+    // Keep --sl-fg if the sibling attribute (data-sl-fg vs data-sl-fg-fill) still uses it
+    if (varName === "--sl-fg") {
+      const other = attr === "data-sl-fg" ? "data-sl-fg-fill" : "data-sl-fg";
+      if (el.hasAttribute && el.hasAttribute(other)) return;
+    }
+    if (el.style && typeof el.style.removeProperty === "function") {
+      el.style.removeProperty(varName);
+    }
+  }
+
+  function applyInlineStylesToElement(el, colorApi, varRoles, activeCompanions) {
     if (!el || el.nodeType !== 1) return false;
     if (typeof el.id === "string" && el.id.startsWith("superlevels-")) return false;
     if (el.tagName && SKIP_INLINE_TAGS.has(el.tagName.toUpperCase())) return false;
@@ -1711,6 +1804,58 @@
     const style = el.style;
     if (!style) return false;
 
+    // 0. Inline CSS custom properties (e.g. style="--card-bg: #fff; --text-color: #111")
+    if (typeof style.length === "number" && style.length > 0) {
+      const customProps = [];
+      for (let i = 0; i < style.length; i++) {
+        const p = style[i];
+        if (typeof p === "string" && p.startsWith("--") && !p.startsWith("--sl-")) {
+          customProps.push(p);
+        }
+      }
+      for (let i = 0; i < customProps.length; i++) {
+        const prop = customProps[i];
+        const rawVal = style.getPropertyValue(prop);
+        if (!rawVal || rawVal.includes("var(")) continue;
+        const entry = varRoles && varRoles.get(prop);
+        const roles = entry && entry.roles.size > 0 ? Array.from(entry.roles) : [];
+        if (roles.length > 1) {
+          const activeRoles = activeCompanions && activeCompanions.get(prop);
+          if (activeRoles && activeRoles.size > 0) {
+            for (const role of activeRoles) {
+              const res = mapCustomPropValueForRole(rawVal, role, entry, prop, api);
+              if (res.changed) {
+                const cName = companionVarName(prop, role);
+                if (style.getPropertyValue(cName) !== res.value) {
+                  let origMap = inlineVarOriginals.get(el);
+                  if (!origMap) { origMap = new Map(); inlineVarOriginals.set(el, origMap); }
+                  if (!origMap.has(cName)) origMap.set(cName, { value: style.getPropertyValue(cName), priority: typeof style.getPropertyPriority === "function" ? style.getPropertyPriority(cName) : "" });
+                  style.setProperty(cName, res.value);
+                  changedAny = true;
+                }
+              }
+            }
+          }
+          continue;
+        }
+        const role = roles.length === 1 ? roles[0] : inferRoleFromVarName(prop);
+        if (!role) continue;
+        const res = mapCustomPropValueForRole(rawVal, role, entry, prop, api);
+        if (res.changed) {
+          let origMap = inlineVarOriginals.get(el);
+          if (!origMap) { origMap = new Map(); inlineVarOriginals.set(el, origMap); }
+          if (!origMap.has(prop)) {
+            origMap.set(prop, {
+              value: rawVal,
+              priority: typeof style.getPropertyPriority === "function" ? style.getPropertyPriority(prop) : "",
+            });
+          }
+          style.setProperty(prop, res.value);
+          changedAny = true;
+        }
+      }
+    }
+
     // 1. Background color (inline style or legacy bgcolor attribute)
     const inlineBg = style.getPropertyValue("background-color") || (el.getAttribute && el.getAttribute("bgcolor")) || "";
     if (inlineBg) {
@@ -1719,7 +1864,7 @@
         const mappedBg = api.mapBackground(parsedBg);
         if (parsedBg.a >= 0.7) refBgRgb = mappedBg.rgb;
         if (mappedBg.changed) {
-          setSlOverride(el, "data-sl-bg", "--sl-bg", mappedBg.css);
+          setSlOverride(el, "data-sl-bg", "--sl-bg", mappedBg.css, false);
           changedAny = true;
         }
       }
@@ -1730,12 +1875,12 @@
     if (inlineBgi && /gradient\s*\(/i.test(inlineBgi)) {
       const gradRes = api.transformGradient(inlineBgi);
       if (gradRes.changed) {
-        setSlOverride(el, "data-sl-bgi", "--sl-bgi", gradRes.css);
+        setSlOverride(el, "data-sl-bgi", "--sl-bgi", gradRes.css, false);
         changedAny = true;
       }
     }
 
-    // 3. Foreground color (inline style or legacy color/text attributes)
+    // 3. Foreground color (inline style, -webkit-text-fill-color, or legacy color/text attributes)
     let inlineFg = style.getPropertyValue("color") || "";
     if (!inlineFg && el.getAttribute) {
       inlineFg = el.getAttribute("color") || "";
@@ -1748,8 +1893,23 @@
       if (parsedFg && !parsedFg.isLightDark) {
         const mappedFg = api.mapForeground(parsedFg, refBgRgb);
         if (mappedFg.changed) {
-          setSlOverride(el, "data-sl-fg", "--sl-fg", mappedFg.css);
+          setSlOverride(el, "data-sl-fg", "--sl-fg", mappedFg.css, false);
           changedAny = true;
+        }
+      }
+    }
+
+    const inlineFill = style.getPropertyValue("-webkit-text-fill-color") || "";
+    if (inlineFill) {
+      const bgClip = (style.getPropertyValue("background-clip") || style.getPropertyValue("-webkit-background-clip") || "").toLowerCase();
+      if (!bgClip.includes("text")) {
+        const parsedFill = parse(inlineFill);
+        if (parsedFill && !parsedFill.isLightDark && parsedFill.a > 0.1) {
+          const mappedFill = api.mapForeground(parsedFill, refBgRgb);
+          if (mappedFill.changed) {
+            setSlOverride(el, "data-sl-fg-fill", "--sl-fg", mappedFill.css, false);
+            changedAny = true;
+          }
         }
       }
     }
@@ -1765,7 +1925,7 @@
     if (borderRaw) {
       const bdRes = rewriteTokenListColors(borderRaw, "bd", null, api);
       if (bdRes.changed) {
-        setSlOverride(el, "data-sl-bd", "--sl-bd", bdRes.value);
+        setSlOverride(el, "data-sl-bd", "--sl-bd", bdRes.value, false);
         changedAny = true;
       }
     }
@@ -1775,7 +1935,7 @@
     if (shadowRaw) {
       const shRes = api.transformShadow(shadowRaw);
       if (shRes.changed) {
-        setSlOverride(el, "data-sl-shadow", "--sl-shadow", shRes.css);
+        setSlOverride(el, "data-sl-shadow", "--sl-shadow", shRes.css, false);
         changedAny = true;
       }
     }
@@ -1783,14 +1943,14 @@
     return changedAny;
   }
 
-  function applyInlineStylesInRoot(root, colorApi) {
+  function applyInlineStylesInRoot(root, colorApi, varRoles, activeCompanions) {
     if (!root || typeof root.querySelectorAll !== "function") return 0;
     const api = resolveColorApi(colorApi);
     let count = 0;
     try {
       const els = root.querySelectorAll("[style], [bgcolor], [color], [text]");
       for (let i = 0; i < els.length; i++) {
-        if (applyInlineStylesToElement(els[i], api)) count++;
+        if (applyInlineStylesToElement(els[i], api, varRoles, activeCompanions)) count++;
       }
     } catch (_) {
       // Ignore query failures
@@ -1798,7 +1958,7 @@
     return count;
   }
 
-  // --- Computed Fallback Pass ---
+  // --- Computed Fallback Pass (Zero-Reflow Batched + Contrast-Guaranteed) ---
   function hasDirectTextContent(el) {
     const nodes = el.childNodes;
     if (!nodes) return false;
@@ -1811,23 +1971,77 @@
     return false;
   }
 
-  function resolveEffectiveBgRgb(el, getCS, colorApi) {
+  function isEditableTextEl(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    if (typeof el.getAttribute === "function") {
+      const ce = el.getAttribute("contenteditable");
+      if (ce === "" || ce === "true" || ce === "plaintext-only") return true;
+    }
+    return false;
+  }
+
+  function averageOpaqueGradientColor(bgiStr, colorApi) {
+    if (!bgiStr || !bgiStr.includes("gradient(") || typeof colorApi.extractGradientColors !== "function") {
+      return null;
+    }
+    const stops = colorApi.extractGradientColors(bgiStr);
+    if (!stops || stops.length === 0) return null;
+    let rSum = 0;
+    let gSum = 0;
+    let bSum = 0;
+    let aSum = 0;
+    let weight = 0;
+    for (let i = 0; i < stops.length; i++) {
+      const s = stops[i];
+      if (!s || s.a <= 0.05) continue;
+      rSum += s.r * s.a;
+      gSum += s.g * s.a;
+      bSum += s.b * s.a;
+      aSum += s.a;
+      weight += 1;
+    }
+    if (weight === 0 || aSum <= 0.05) return null;
+    return {
+      r: Math.round(rSum / aSum),
+      g: Math.round(gSum / aSum),
+      b: Math.round(bSum / aSum),
+      a: Math.min(1, aSum / weight),
+    };
+  }
+
+  function resolveEffectiveBgRgb(el, getCS, colorApi, pendingBg, pendingBgi) {
     const layers = [];
     let cur = el;
     let steps = 0;
-    while (cur && cur.nodeType === 1 && steps < 24) {
+    while (cur && cur.nodeType === 1 && steps < 28) {
       steps++;
       let parsed = null;
-      if (cur.hasAttribute && cur.hasAttribute("data-sl-bg") && cur.style) {
+      if (pendingBg && pendingBg.has(cur)) {
+        parsed = pendingBg.get(cur);
+      }
+      if (!parsed && cur.hasAttribute && cur.hasAttribute("data-sl-bg") && cur.style) {
         const slBg = cur.style.getPropertyValue("--sl-bg");
         if (slBg) parsed = colorApi.parseColor(slBg);
       }
+      let cs = null;
       if (!parsed) {
         try {
-          const cs = getCS(cur);
+          cs = getCS(cur);
           if (cs && cs.backgroundColor) parsed = colorApi.parseColor(cs.backgroundColor);
         } catch (_) {
           // Ignore
+        }
+      }
+      if ((!parsed || parsed.a <= 0.05) && cur) {
+        const bgiStr =
+          (pendingBgi && pendingBgi.get(cur)) ||
+          (cur.hasAttribute && cur.hasAttribute("data-sl-bgi") && cur.style && cur.style.getPropertyValue("--sl-bgi")) ||
+          (cs && cs.backgroundImage) ||
+          "";
+        if (bgiStr && bgiStr.includes("gradient(")) {
+          const gradAvg = averageOpaqueGradientColor(bgiStr, colorApi);
+          if (gradAvg && gradAvg.a > 0.25) parsed = gradAvg;
         }
       }
       if (parsed && parsed.a > 0.01) {
@@ -1845,10 +2059,17 @@
     return [acc.r, acc.g, acc.b];
   }
 
+  function isFallbackOwned(el, attr) {
+    const set = fallbackAttrs.get(el);
+    return Boolean(set && set.has(attr));
+  }
+
   function applyComputedFallback(root, colorApi, options) {
     const api = resolveColorApi(colorApi);
     const opts = options || {};
     const maxNodes = typeof opts.maxNodes === "number" && opts.maxNodes > 0 ? opts.maxNodes : 600;
+    const viewportOnly = Boolean(opts.viewportOnly);
+    const hasCascadeLayers = Boolean(opts.hasCascadeLayers);
     const doc = getRootDocument(root);
     const win = (doc && doc.defaultView) || (typeof globalThis !== "undefined" ? globalThis : null);
     const getCS =
@@ -1859,132 +2080,308 @@
           : null;
     if (!getCS) return { visited: 0, adjusted: 0 };
 
-    const queue = [];
-    const seen = new Set();
-    const enqueue = (node) => {
-      if (node && node.nodeType === 1 && !seen.has(node)) {
-        seen.add(node);
-        queue.push(node);
+    const vpHeight = (win && typeof win.innerHeight === "number" && win.innerHeight) || 900;
+    const vpWidth = (win && typeof win.innerWidth === "number" && win.innerWidth) || 1440;
+
+    // If revalidating mutated roots, strip stale fallback-only bg/fg on the explicit roots first
+    // so tab/class toggles (e.g. active pill -> inactive transparent tab) never keep stale overrides.
+    if (opts.revalidateExisting && opts.roots && opts.roots.length > 0) {
+      for (let i = 0; i < opts.roots.length; i++) {
+        const rNode = opts.roots[i];
+        if (!rNode || rNode.nodeType !== 1) continue;
+        if (isFallbackOwned(rNode, "data-sl-bg")) removeSlOverride(rNode, "data-sl-bg", "--sl-bg");
+        if (isFallbackOwned(rNode, "data-sl-fg")) removeSlOverride(rNode, "data-sl-fg", "--sl-fg");
+        if (isFallbackOwned(rNode, "data-sl-fg-fill")) removeSlOverride(rNode, "data-sl-fg-fill", "--sl-fg");
       }
-    };
-    if (opts.roots && opts.roots.length !== undefined) {
-      for (let i = 0; i < opts.roots.length; i++) enqueue(opts.roots[i]);
-    } else if (isShadowRootNode(root)) {
-      const ch = root.children || [];
-      for (let i = 0; i < ch.length; i++) enqueue(ch[i]);
-    } else if (root) {
-      // Prioritize fixed/modal/cookie banners and prominent CTA buttons before walking deep subtrees
-      // so overlays appended at the end of <body> are never starved on large SPAs.
-      if (typeof root.querySelectorAll === "function") {
-        try {
-          const priority = root.querySelectorAll(
-            'dialog, [role="dialog"], [role="alertdialog"], [role="banner"], header, nav, footer, [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i]'
-          );
-          for (let i = 0; i < priority.length && i < 120; i++) enqueue(priority[i]);
-        } catch (_) {}
-      }
-      const start = root.body || root.documentElement;
-      if (start) enqueue(start);
     }
+
+    const seen = new Set();
+    const pendingBg = new Map(); // el -> { r, g, b, a }
+    const pendingBgi = new Map(); // el -> css string
+    const pendingWrites = []; // { op: "set"|"remove", el, attr, varName, css }
+    const fgVerifyQueue = []; // { el, css, bgRgb, isFill }
 
     let visited = 0;
     let adjusted = 0;
-    let head = 0;
 
-    while (head < queue.length && visited < maxNodes) {
-      const el = queue[head++];
-      if (!el || el.nodeType !== 1) continue;
-      if (typeof el.id === "string" && el.id.startsWith("superlevels-")) continue;
-      const tag = el.tagName ? el.tagName.toUpperCase() : "";
-      if (SKIP_COMPUTED_TAGS.has(tag)) continue;
-      if (el.namespaceURI === "http://www.w3.org/2000/svg") continue;
-
-      let cs;
-      try {
-        cs = getCS(el);
-      } catch (_) {
-        continue;
-      }
-      if (!cs || cs.display === "none") continue;
-
-      // Enqueue element children (BFS keeps top-level layout elements prioritized within budget)
-      const children = el.children;
-      if (children && children.length > 0 && queue.length < maxNodes * 3) {
-        for (let i = 0; i < children.length; i++) {
-          enqueue(children[i]);
+    function processQueue(initialNodes, budget) {
+      const queue = [];
+      const enqueue = (node) => {
+        if (node && node.nodeType === 1 && !seen.has(node)) {
+          seen.add(node);
+          queue.push(node);
         }
-      }
+      };
+      for (let i = 0; i < initialNodes.length; i++) enqueue(initialNodes[i]);
 
-      if (cs.visibility === "hidden") continue;
-      visited++;
-      let elAdjusted = false;
+      let head = 0;
+      let localVisited = 0;
 
-      // 1. Bright background straggler
-      if (!el.hasAttribute("data-sl-bg") && cs.backgroundColor) {
-        const bg = api.parseColor(cs.backgroundColor);
-        if (bg && bg.a > 0.25) {
-          const L = api.rgbToOklch(bg.r, bg.g, bg.b)[0];
-          if (L > 0.68) {
-            const mapped = api.mapBackground(bg);
-            if (mapped.changed) {
-              setSlOverride(el, "data-sl-bg", "--sl-bg", mapped.css);
-              elAdjusted = true;
+      while (head < queue.length && visited < maxNodes && localVisited < budget) {
+        const el = queue[head++];
+        if (!el || el.nodeType !== 1) continue;
+        if (typeof el.id === "string" && el.id.startsWith("superlevels-")) continue;
+        const tag = el.tagName ? el.tagName.toUpperCase() : "";
+        if (SKIP_COMPUTED_TAGS.has(tag)) continue;
+        if (el.namespaceURI === "http://www.w3.org/2000/svg") continue;
+
+        let cs;
+        try {
+          cs = getCS(el);
+        } catch (_) {
+          continue;
+        }
+        if (!cs || cs.display === "none") continue;
+
+        // Viewport pruning for scroll sweeps (still allow fixed/sticky/dialog containers through)
+        if (viewportOnly && typeof el.getBoundingClientRect === "function") {
+          const pos = cs.position || "";
+          if (pos !== "fixed" && pos !== "sticky" && tag !== "BODY" && tag !== "HTML") {
+            const rect = el.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              if (rect.bottom < -200 || rect.top > vpHeight + 200 || rect.right < -100 || rect.left > vpWidth + 100) {
+                continue;
+              }
             }
           }
         }
-      }
 
-      // 2. Bright gradient straggler
-      if (!el.hasAttribute("data-sl-bgi") && cs.backgroundImage && cs.backgroundImage.includes("gradient(")) {
-        const grad = api.transformGradient(cs.backgroundImage);
-        if (grad.changed) {
-          setSlOverride(el, "data-sl-bgi", "--sl-bgi", grad.css);
-          elAdjusted = true;
+        // Enqueue children (BFS keeps container backgrounds ahead of their descendant text nodes!)
+        const children = el.children;
+        if (children && children.length > 0 && queue.length < maxNodes * 4) {
+          for (let i = 0; i < children.length; i++) {
+            enqueue(children[i]);
+          }
         }
-      }
 
-      // 3. Bright border straggler
-      if (!el.hasAttribute("data-sl-bd")) {
-        const borderTopW = parseFloat(cs.borderTopWidth) || 0;
-        const borderTopStyle = cs.borderTopStyle || "";
-        if (borderTopW > 0 && borderTopStyle !== "none" && borderTopStyle !== "hidden" && cs.borderTopColor) {
-          const bd = api.parseColor(cs.borderTopColor);
-          if (bd && bd.a > 0.25) {
-            const bdL = api.rgbToOklch(bd.r, bd.g, bd.b)[0];
-            if (bdL > 0.78) {
-              const mapped = api.mapBorder(bd);
+        if (cs.visibility === "hidden") continue;
+        visited++;
+        localVisited++;
+        let elAdjusted = false;
+
+        // 1. Bright background straggler (skip CSS mask-image icons where backgroundColor is the icon ink)
+        const maskImg = String(cs.maskImage || cs.webkitMaskImage || "").toLowerCase();
+        const isMaskIconEl = maskImg.includes("url(") && maskImg !== "none";
+        if (!el.hasAttribute("data-sl-bg") && cs.backgroundColor) {
+          const bg = api.parseColor(cs.backgroundColor);
+          if (bg && bg.a > 0.25) {
+            const L = api.rgbToOklch(bg.r, bg.g, bg.b)[0];
+            if (isMaskIconEl) {
+              // Dark monochrome CSS mask icon on dark surface -> lift backgroundColor as foreground ink
+              if (L < 0.48) {
+                const effParentBg = el.parentElement
+                  ? resolveEffectiveBgRgb(el.parentElement, getCS, api, pendingBg, pendingBgi)
+                  : api.DARK_BG_RGB || [20, 21, 25];
+                const parentL = api.rgbToOklch(effParentBg[0], effParentBg[1], effParentBg[2])[0];
+                if (parentL < 0.48) {
+                  const mapped = api.mapForeground(bg, effParentBg);
+                  if (mapped.changed) {
+                    pendingWrites.push({ op: "set", el, attr: "data-sl-bg", varName: "--sl-bg", css: mapped.css });
+                    elAdjusted = true;
+                  }
+                }
+              }
+            } else if (L > 0.68) {
+              const mapped = api.mapBackground(bg);
               if (mapped.changed) {
-                setSlOverride(el, "data-sl-bd", "--sl-bd", mapped.css);
+                pendingBg.set(el, { r: mapped.rgb[0], g: mapped.rgb[1], b: mapped.rgb[2], a: mapped.a });
+                pendingWrites.push({ op: "set", el, attr: "data-sl-bg", varName: "--sl-bg", css: mapped.css });
                 elAdjusted = true;
               }
             }
           }
         }
-      }
 
-      // 4. Dark-on-dark text guard
-      if (!el.hasAttribute("data-sl-fg") && (FORM_TEXT_TAGS.has(tag) || hasDirectTextContent(el))) {
-        const fg = cs.color ? api.parseColor(cs.color) : null;
-        if (fg && fg.a > 0.2) {
-          const fgL = api.rgbToOklch(fg.r, fg.g, fg.b)[0];
-          if (fgL < 0.45) {
-            const effBgRgb = resolveEffectiveBgRgb(el, getCS, api);
+        // 2. Bright gradient straggler
+        if (!el.hasAttribute("data-sl-bgi") && cs.backgroundImage && cs.backgroundImage.includes("gradient(")) {
+          const grad = api.transformGradient(cs.backgroundImage);
+          if (grad.changed) {
+            pendingBgi.set(el, grad.css);
+            pendingWrites.push({ op: "set", el, attr: "data-sl-bgi", varName: "--sl-bgi", css: grad.css });
+            elAdjusted = true;
+          }
+        }
+
+        // 3. Bright border straggler
+        if (!el.hasAttribute("data-sl-bd")) {
+          const borderTopW = parseFloat(cs.borderTopWidth) || 0;
+          const borderTopStyle = cs.borderTopStyle || "";
+          if (borderTopW > 0 && borderTopStyle !== "none" && borderTopStyle !== "hidden" && cs.borderTopColor) {
+            const bd = api.parseColor(cs.borderTopColor);
+            if (bd && bd.a > 0.25) {
+              const bdL = api.rgbToOklch(bd.r, bd.g, bd.b)[0];
+              if (bdL > 0.78) {
+                const mapped = api.mapBorder(bd);
+                if (mapped.changed) {
+                  pendingWrites.push({ op: "set", el, attr: "data-sl-bd", varName: "--sl-bd", css: mapped.css });
+                  elAdjusted = true;
+                }
+              }
+            }
+          }
+        }
+
+        // 4. Perceptual contrast guard (dark-on-dark, low-contrast chromatic/gray on dark, white-on-white, -webkit-text-fill-color)
+        if (FORM_TEXT_TAGS.has(tag) || hasDirectTextContent(el) || isEditableTextEl(el)) {
+          const bgClip = String(cs.backgroundClip || cs.webkitBackgroundClip || "").toLowerCase();
+          const isClipText = bgClip.includes("text");
+          const rawFill = !isClipText && cs.webkitTextFillColor && cs.webkitTextFillColor !== cs.color ? cs.webkitTextFillColor : "";
+          const rawFg = rawFill || cs.color || "";
+          const fg = rawFg ? api.parseColor(rawFg) : null;
+
+          if (fg && fg.a > 0.15) {
+            const effBgRgb = resolveEffectiveBgRgb(el, getCS, api, pendingBg, pendingBgi);
+            const effBgObj = { r: effBgRgb[0], g: effBgRgb[1], b: effBgRgb[2], a: 1 };
+            const effFg = api.compositeOver(fg, effBgObj);
+            const effFgRgb = [effFg.r, effFg.g, effFg.b];
+            const fgL = api.rgbToOklch(effFg.r, effFg.g, effFg.b)[0];
             const bgL = api.rgbToOklch(effBgRgb[0], effBgRgb[1], effBgRgb[2])[0];
-            if (bgL < 0.45) {
-              const mapped = api.mapForeground(fg, effBgRgb);
-              if (mapped.changed) {
-                setSlOverride(el, "data-sl-fg", "--sl-fg", mapped.css);
+            const cr = api.wcagContrast(effFgRgb, effBgRgb);
+            const lc = Math.abs(api.apcaLc(effFgRgb, effBgRgb));
+            const opacityVal = cs.opacity === undefined || cs.opacity === "" ? 1 : parseFloat(cs.opacity);
+            const isDimmed = Number.isFinite(opacityVal) && opacityVal < 0.55;
+
+            if (bgL < 0.48) {
+              // Dark surface: catch dark-on-dark AND low-contrast mid-gray / dark chromatic text
+              const needsFix = isDimmed
+                ? fgL < 0.45 && cr < 3.0
+                : fgL < 0.72 && (cr < 4.2 || lc < 50);
+
+              if (needsFix) {
+                const mapped = api.mapForeground(fg, effBgRgb);
+                if (mapped.changed) {
+                  pendingWrites.push({ op: "set", el, attr: "data-sl-fg", varName: "--sl-fg", css: mapped.css });
+                  if (rawFill) {
+                    pendingWrites.push({ op: "set", el, attr: "data-sl-fg-fill", varName: "--sl-fg", css: mapped.css });
+                  }
+                  if (hasCascadeLayers) {
+                    fgVerifyQueue.push({ el, css: mapped.css, bgRgb: effBgRgb, isFill: Boolean(rawFill) });
+                  }
+                  elAdjusted = true;
+                }
+              }
+            } else if (bgL > 0.68 && fgL > 0.60 && cr < 3.5) {
+              // Light-on-light guard (e.g. light text over a preserved bright badge/pill/surface)
+              if (isFallbackOwned(el, "data-sl-fg")) {
+                pendingWrites.push({ op: "remove", el, attr: "data-sl-fg", varName: "--sl-fg" });
+                if (isFallbackOwned(el, "data-sl-fg-fill")) {
+                  pendingWrites.push({ op: "remove", el, attr: "data-sl-fg-fill", varName: "--sl-fg" });
+                }
+                elAdjusted = true;
+              } else {
+                const darkInk = api.DARK_BG_HEX || "#141519";
+                pendingWrites.push({ op: "set", el, attr: "data-sl-fg", varName: "--sl-fg", css: darkInk });
+                if (rawFill) {
+                  pendingWrites.push({ op: "set", el, attr: "data-sl-fg-fill", varName: "--sl-fg", css: darkInk });
+                }
                 elAdjusted = true;
               }
             }
           }
         }
-      }
 
-      if (elAdjusted) adjusted++;
+        if (elAdjusted) adjusted++;
+      }
+    }
+
+    // Tiered walk: explicit roots first, then active modals/overlays completely, then main document.
+    // Separating tiers prevents <header>/<nav>/<footer> subtrees from starving open dialogs/modals.
+    if (opts.roots && opts.roots.length !== undefined) {
+      processQueue(opts.roots, maxNodes);
+    } else if (isShadowRootNode(root)) {
+      processQueue(root.children || [], maxNodes);
+    } else if (root) {
+      if (typeof root.querySelectorAll === "function") {
+        try {
+          const modals = root.querySelectorAll(
+            'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="modal" i], [class*="overlay" i], [class*="drawer" i], [class*="popover" i]'
+          );
+          if (modals.length > 0) {
+            const modalRoots = [];
+            for (let i = 0; i < modals.length && i < 60; i++) modalRoots.push(modals[i]);
+            processQueue(modalRoots, Math.max(400, Math.floor(maxNodes * 0.55)));
+          }
+        } catch (_) {}
+      }
+      const start = root.body || root.documentElement;
+      if (start && visited < maxNodes) {
+        processQueue([start], maxNodes - visited);
+      }
+    }
+
+    // Single batched write flush (zero mid-loop layout/style thrashing!)
+    for (let i = 0; i < pendingWrites.length; i++) {
+      const w = pendingWrites[i];
+      if (w.op === "set") {
+        setSlOverride(w.el, w.attr, w.varName, w.css, true);
+      } else if (w.op === "remove") {
+        removeSlOverride(w.el, w.attr, w.varName);
+      }
+    }
+
+    // Post-flush verification ONLY when @layer rules exist: if a layered `!important` rule
+    // defeated unlayered `[data-sl-fg] !important`, escalate that specific element to inline `!important`
+    // (which beats every @layer !important per CSS Cascade Level 5) and record original for clean teardown.
+    if (hasCascadeLayers && fgVerifyQueue.length > 0) {
+      for (let i = 0; i < fgVerifyQueue.length; i++) {
+        const item = fgVerifyQueue[i];
+        try {
+          const postCS = getCS(item.el);
+          const actualRaw = item.isFill && postCS.webkitTextFillColor ? postCS.webkitTextFillColor : postCS.color;
+          const actualFg = actualRaw ? api.parseColor(actualRaw) : null;
+          if (actualFg) {
+            const eff = api.compositeOver(actualFg, { r: item.bgRgb[0], g: item.bgRgb[1], b: item.bgRgb[2], a: 1 });
+            if (api.wcagContrast([eff.r, eff.g, eff.b], item.bgRgb) < 3.5 && item.el.style) {
+              let orig = inlineImportantOriginals.get(item.el);
+              if (!orig) { orig = new Map(); inlineImportantOriginals.set(item.el, orig); }
+              const prop = item.isFill ? "-webkit-text-fill-color" : "color";
+              if (!orig.has(prop)) {
+                orig.set(prop, {
+                  value: item.el.style.getPropertyValue(prop),
+                  priority: typeof item.el.style.getPropertyPriority === "function" ? item.el.style.getPropertyPriority(prop) : "",
+                });
+              }
+              item.el.style.setProperty(prop, item.css, "important");
+            }
+          }
+        } catch (_) {}
+      }
     }
 
     return { visited, adjusted };
+  }
+
+  function restoreInlineMap(el, weakMap) {
+    const orig = weakMap.get(el);
+    if (!orig || !el.style) return;
+    for (const [prop, saved] of orig) {
+      if (saved.value) {
+        el.style.setProperty(prop, saved.value, saved.priority || "");
+      } else if (typeof el.style.removeProperty === "function") {
+        el.style.removeProperty(prop);
+      }
+    }
+    weakMap.delete(el);
+  }
+
+  function clearFallbackOverrides(root) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ");
+    try {
+      const els = root.querySelectorAll(selector);
+      for (let i = 0; i < els.length; i++) {
+        const el = els[i];
+        const owned = fallbackAttrs.get(el);
+        if (!owned || owned.size === 0) continue;
+        for (let j = 0; j < SL_ATTRS.length; j++) {
+          const [attr, varName] = SL_ATTRS[j];
+          if (owned.has(attr)) {
+            removeSlOverride(el, attr, varName);
+          }
+        }
+        restoreInlineMap(el, inlineImportantOriginals);
+      }
+    } catch (_) {}
   }
 
   // --- Teardown ---
@@ -1999,6 +2396,9 @@
         el.style.removeProperty(varName);
       }
     }
+    fallbackAttrs.delete(el);
+    restoreInlineMap(el, inlineVarOriginals);
+    restoreInlineMap(el, inlineImportantOriginals);
   }
 
   function clearRoot(root) {
@@ -2013,7 +2413,7 @@
       }
     }
 
-    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ");
+    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ") + ", [style]";
     try {
       if (typeof root.querySelectorAll === "function") {
         const els = root.querySelectorAll(selector);
@@ -2042,6 +2442,7 @@
     applyInlineStylesToElement,
     applyInlineStylesInRoot,
     applyComputedFallback,
+    clearFallbackOverrides,
     clearRoot,
   };
 

@@ -167,6 +167,52 @@ test("fetchBoundedBytes aborts streaming chunked responses exceeding maxBytes an
     const okRes = await bg.fetchBoundedBytes("https://cdn.example.com/ok.css", 1024, false);
     assert.equal(okRes.ok, true);
     assert.equal(new TextDecoder().decode(okRes.buffer), "body{color:#000}");
+
+    // 4. Safe public HTTP(S) redirect is followed and SSRF-validated per hop
+    const seenUrls = [];
+    globalThis.fetch = async (u) => {
+      seenUrls.push(u);
+      if (u === "https://cdn.example.com/old.css") {
+        return {
+          type: "basic",
+          status: 302,
+          ok: false,
+          headers: new Headers({ location: "https://cdn2.example.net/new.css" }),
+        };
+      }
+      return {
+        type: "basic",
+        status: 200,
+        ok: true,
+        headers: new Headers({ "content-type": "text/css" }),
+        arrayBuffer: async () => new TextEncoder().encode("p{color:#111}").buffer,
+      };
+    };
+    const safeRedir = await bg.fetchBoundedBytes(
+      "https://cdn.example.com/old.css",
+      1024,
+      false,
+      "https://public.example.com/"
+    );
+    assert.equal(safeRedir.ok, true);
+    assert.deepEqual(seenUrls, ["https://cdn.example.com/old.css", "https://cdn2.example.net/new.css"]);
+    assert.equal(new TextDecoder().decode(safeRedir.buffer), "p{color:#111}");
+
+    // 5. Redirect to loopback/private host is STILL blocked by SSRF guard
+    globalThis.fetch = async () => ({
+      type: "basic",
+      status: 302,
+      ok: false,
+      headers: new Headers({ location: "http://127.0.0.1:8080/internal.css" }),
+    });
+    const evilRedir = await bg.fetchBoundedBytes(
+      "https://cdn.example.com/evil.css",
+      1024,
+      false,
+      "https://public.example.com/"
+    );
+    assert.equal(evilRedir.ok, false);
+    assert.equal(evilRedir.error, "blocked-redirect");
   } finally {
     globalThis.fetch = origFetch;
   }

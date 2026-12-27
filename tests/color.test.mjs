@@ -759,3 +759,12 @@ test("transformGradient: transparent bright scroll-fade stops map to dark canvas
   assert.ok(fade.css.includes("rgba(20, 21, 25, 0)"));
   assert.ok(fade.css.includes("#141519"));
 });
+
+test("mapForeground enforces APCA/WCAG contrast floor for neutral text on elevated dark surfaces", () => {
+  const elevatedPill = [58, 62, 74]; // #3a3e4a elevated surface
+  const mutedGray = color.parseColor("#6e6e73");
+  const mapped = color.mapForeground(mutedGray, elevatedPill);
+  assert.equal(mapped.changed, true);
+  assert.ok(color.wcagContrast(mapped.rgb, elevatedPill) >= 4.5, `WCAG too low: ${color.wcagContrast(mapped.rgb, elevatedPill)}`);
+  assert.ok(Math.abs(color.apcaLc(mapped.rgb, elevatedPill)) >= 55, `APCA too low: ${color.apcaLc(mapped.rgb, elevatedPill)}`);
+});

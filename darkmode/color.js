@@ -1296,7 +1296,25 @@
     // Neutral dark text
     if (C < 0.035) {
       const newL = 0.9244 - (0.9244 - 0.66) * Math.pow(L / 0.72, 1.15);
-      const rgb = oklchToSrgb(newL, 0.0085, 265 * DEG_TO_RAD);
+      let rgb = oklchToSrgb(newL, 0.0085, 265 * DEG_TO_RAD);
+      // When mapping against an explicit elevated/custom background, enforce contrast floor
+      // so muted grays never drop below readable contrast on elevated dark cards or pills.
+      if (refBgRgb && (Math.abs(apcaLc(rgb, bg)) < 55 || wcagContrast(rgb, bg) < 4.5)) {
+        let lo = newL;
+        let hi = 0.98;
+        let bestRgb = oklchToSrgb(hi, 0.0085, 265 * DEG_TO_RAD);
+        for (let i = 0; i < 16; i++) {
+          const mid = (lo + hi) * 0.5;
+          const cand = oklchToSrgb(mid, 0.0085, 265 * DEG_TO_RAD);
+          if (Math.abs(apcaLc(cand, bg)) >= 55 && wcagContrast(cand, bg) >= 4.5) {
+            bestRgb = cand;
+            hi = mid;
+          } else {
+            lo = mid;
+          }
+        }
+        rgb = bestRgb;
+      }
       return makeMapResult(true, rgb, a);
     }
 
