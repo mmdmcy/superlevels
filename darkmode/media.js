@@ -180,7 +180,7 @@
     if (s === "currentcolor") return { r: 0, g: 0, b: 0, a: 1, currentColor: true };
     if (s.startsWith("url(")) return null;
 
-    if (NAMED_COLORS[s]) {
+    if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, s)) {
       const c = NAMED_COLORS[s];
       return { r: c[0], g: c[1], b: c[2], a: c[3] };
     }
@@ -721,7 +721,13 @@
     }
 
     // 5. Opaque white-background image
+    const isAvatar =
+      Boolean(h.isAvatar) ||
+      Boolean(hintText && /\b(avatar|gravatar|identicon|user-?avatar|profile-?pic)\b/i.test(hintText));
     if (borderWhiteRatio >= 0.7 && borderUniformity >= 0.65) {
+      if (isAvatar) {
+        return { action: "none", reason: "avatar-preserve", features };
+      }
       if (!isColorful && (whiteRatio >= 0.45 || bimodalScore >= 0.75) && grayBuckets <= 0.875) {
         return { action: "invert-diagram", reason: "white-bg-mono-diagram", features };
       }
@@ -797,16 +803,42 @@
     return m ? m[1].trim() : null;
   }
 
+  const MAX_SVG_MARKUP_CHARS = 131072; // 128 KB cap prevents ReDoS/stalls on huge vector files
+
+  function stripDelimitedLinear(text, openToken, closeToken, caseInsensitive) {
+    const hay = caseInsensitive ? text.toLowerCase() : text;
+    const open = caseInsensitive ? openToken.toLowerCase() : openToken;
+    const close = caseInsensitive ? closeToken.toLowerCase() : closeToken;
+    let out = "";
+    let pos = 0;
+    while (pos < text.length) {
+      const start = hay.indexOf(open, pos);
+      if (start === -1) {
+        out += text.slice(pos);
+        break;
+      }
+      out += text.slice(pos, start);
+      const end = hay.indexOf(close, start + open.length);
+      if (end === -1) break;
+      pos = end + close.length;
+    }
+    return out;
+  }
+
   function classifySvgMarkup(svgText) {
     const markup = decodeSvgDataUrl(svgText);
-    if (!markup || !/<svg[\s>]/i.test(markup)) {
+    if (!markup || markup.length > MAX_SVG_MARKUP_CHARS) {
+      return { action: "none", reason: markup && markup.length > MAX_SVG_MARKUP_CHARS ? "svg-too-large" : "svg-invalid" };
+    }
+    if (!/<svg[\s>]/i.test(markup)) {
       return { action: "none", reason: "svg-invalid" };
     }
 
-    // Strip comments and non-rendered definition blocks before scanning shapes.
-    const cleaned = markup
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/<(defs|clipPath|mask|pattern)[\s\S]*?<\/\1>/gi, "");
+    // Linear-time O(n) stripping of comments and non-rendered definition blocks (ReDoS-safe).
+    let cleaned = stripDelimitedLinear(markup, "<!--", "-->", false);
+    for (const tag of ["defs", "clipPath", "mask", "pattern"]) {
+      cleaned = stripDelimitedLinear(cleaned, `<${tag}`, `</${tag}>`, true);
+    }
 
     const svgOpenMatch = cleaned.match(/<svg\b[^>]*>/i);
     const svgOpenTag = svgOpenMatch ? svgOpenMatch[0] : "";
@@ -1168,12 +1200,23 @@
       return cached;
     }
 
+    let isCircularAvatar = false;
+    try {
+      if (typeof getComputedStyle === "function" && el.naturalWidth <= 128 && el.naturalHeight <= 128) {
+        const br = getComputedStyle(el).borderRadius || "";
+        if (br.includes("50%") || br.includes("9999") || br.includes("999px")) {
+          isCircularAvatar = true;
+        }
+      }
+    } catch (_) {}
+
     const hints = {
       naturalWidth: el.naturalWidth,
       naturalHeight: el.naturalHeight,
       alt: el.getAttribute("alt") || "",
       className: typeof el.className === "string" ? el.className : "",
       src,
+      isAvatar: isCircularAvatar,
     };
 
     if (/^data:image\/svg\+xml/i.test(src)) {
@@ -1193,6 +1236,7 @@
             alt: hints.alt,
             className: hints.className,
             src: hints.src,
+            isAvatar: hints.isAvatar,
             qrChecked: true,
           });
           const aspect = el.naturalWidth / el.naturalHeight;

@@ -190,7 +190,7 @@
     if (typeof raw !== "string") return null;
     const str = raw.trim().toLowerCase();
     if (!str) return null;
-    if (NAMED_COLORS[str]) {
+    if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, str)) {
       const c = NAMED_COLORS[str];
       return { r: c.r, g: c.g, b: c.b, a: c.a };
     }

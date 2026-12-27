@@ -599,3 +599,45 @@ test("classifySvgMarkup: dark-backdrop SVG is never inverted", () => {
   assert.equal(res.action, "none");
   assert.equal(res.reason, "svg-dark-backdrop");
 });
+
+test("classifySvgMarkup: ReDoS-safe linear stripping on unclosed comments and defs", () => {
+  const evilComments = "<svg>" + "<!--".repeat(20000) + "<path fill='#000'/></svg>";
+  const t0 = performance.now();
+  const r1 = classifySvgMarkup(evilComments);
+  const dt1 = performance.now() - t0;
+  assert.ok(dt1 < 100, `Unclosed comments took ${dt1.toFixed(1)}ms (ReDoS!)`);
+  assert.equal(r1.action, "none");
+
+  const evilDefs = "<svg>" + "<defs>".repeat(15000) + "</svg>";
+  const t1 = performance.now();
+  const r2 = classifySvgMarkup(evilDefs);
+  const dt2 = performance.now() - t1;
+  assert.ok(dt2 < 100, `Unclosed defs took ${dt2.toFixed(1)}ms (ReDoS!)`);
+  assert.equal(r2.action, "none");
+});
+
+test("classifyPixels: monochrome white-bg avatar/identicon is preserved (never inverted)", () => {
+  const buf = new Uint8ClampedArray(32 * 32 * 4);
+  for (let y = 0; y < 32; y++) {
+    for (let x = 0; x < 32; x++) {
+      const idx = (y * 32 + x) * 4;
+      const isInk = x >= 10 && x <= 21 && y >= 10 && y <= 21 && (x + y) % 2 === 0;
+      const v = isInk ? 20 : 255;
+      buf[idx] = v;
+      buf[idx + 1] = v;
+      buf[idx + 2] = v;
+      buf[idx + 3] = 255;
+    }
+  }
+  const normal = classifyPixels(buf, 32, 32, { naturalWidth: 64, naturalHeight: 64, src: "diagram.png" });
+  assert.equal(normal.action, "invert-diagram");
+
+  const avatar = classifyPixels(buf, 32, 32, {
+    naturalWidth: 64,
+    naturalHeight: 64,
+    src: "https://avatars.githubusercontent.com/u/306482",
+    className: "avatar circle",
+  });
+  assert.equal(avatar.action, "none");
+  assert.equal(avatar.reason, "avatar-preserve");
+});

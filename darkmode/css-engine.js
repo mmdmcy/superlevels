@@ -1554,7 +1554,7 @@
     try {
       const owner = sheet && sheet.ownerNode;
       if (!owner) return false;
-      if (typeof owner.id === "string" && owner.id.startsWith("superlevels-")) return true;
+      if (typeof owner.id === "string" && (owner.id.startsWith("superlevels-") || owner.id.startsWith("sl-"))) return true;
       if (typeof owner.getAttribute === "function" && owner.getAttribute("data-superlevels") === "1") return true;
     } catch (_) {
       return false;
@@ -1860,16 +1860,31 @@
     if (!getCS) return { visited: 0, adjusted: 0 };
 
     const queue = [];
-    if (opts.roots && opts.roots.length !== undefined) {
-      for (let i = 0; i < opts.roots.length; i++) {
-        if (opts.roots[i] && opts.roots[i].nodeType === 1) queue.push(opts.roots[i]);
+    const seen = new Set();
+    const enqueue = (node) => {
+      if (node && node.nodeType === 1 && !seen.has(node)) {
+        seen.add(node);
+        queue.push(node);
       }
+    };
+    if (opts.roots && opts.roots.length !== undefined) {
+      for (let i = 0; i < opts.roots.length; i++) enqueue(opts.roots[i]);
     } else if (isShadowRootNode(root)) {
       const ch = root.children || [];
-      for (let i = 0; i < ch.length; i++) queue.push(ch[i]);
+      for (let i = 0; i < ch.length; i++) enqueue(ch[i]);
     } else if (root) {
+      // Prioritize fixed/modal/cookie banners and prominent CTA buttons before walking deep subtrees
+      // so overlays appended at the end of <body> are never starved on large SPAs.
+      if (typeof root.querySelectorAll === "function") {
+        try {
+          const priority = root.querySelectorAll(
+            'dialog, [role="dialog"], [role="alertdialog"], [role="banner"], header, nav, footer, [class*="cookie" i], [id*="cookie" i], [class*="consent" i], [id*="consent" i]'
+          );
+          for (let i = 0; i < priority.length && i < 120; i++) enqueue(priority[i]);
+        } catch (_) {}
+      }
       const start = root.body || root.documentElement;
-      if (start) queue.push(start);
+      if (start) enqueue(start);
     }
 
     let visited = 0;
@@ -1896,7 +1911,7 @@
       const children = el.children;
       if (children && children.length > 0 && queue.length < maxNodes * 3) {
         for (let i = 0; i < children.length; i++) {
-          queue.push(children[i]);
+          enqueue(children[i]);
         }
       }
 

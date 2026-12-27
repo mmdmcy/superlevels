@@ -55,8 +55,8 @@
   let headObserver = null;
   let rootAttrObserver = null;
   let bodyObserver = null;
-  const observedShadowRoots = new WeakSet();
-  const processedShadowRoots = new Set(); // WeakRef-like tracked for cleanup
+  const shadowObservers = new Map(); // ShadowRoot -> MutationObserver
+  const processedShadowRoots = new Set();
 
   let lastExternalHtmlClass = "";
   let lastExternalBodyClass = "";
@@ -72,6 +72,9 @@
     try { headObserver?.takeRecords(); } catch {}
     try { rootAttrObserver?.takeRecords(); } catch {}
     try { bodyObserver?.takeRecords(); } catch {}
+    for (const obs of shadowObservers.values()) {
+      try { obs.takeRecords(); } catch {}
+    }
     if (document.documentElement) {
       lastExternalHtmlClass = stripOwnClasses(document.documentElement.className);
     }
@@ -79,6 +82,28 @@
       lastExternalBodyClass = stripOwnClasses(document.body.className);
     }
   }
+
+  function pruneDetachedShadowRoots() {
+    for (const sr of Array.from(processedShadowRoots)) {
+      if (!sr.host || !sr.host.isConnected) {
+        const obs = shadowObservers.get(sr);
+        if (obs) {
+          try { obs.disconnect(); } catch {}
+          shadowObservers.delete(sr);
+        }
+        processedShadowRoots.delete(sr);
+      }
+    }
+    for (const [sr, obs] of Array.from(shadowObservers.entries())) {
+      if (!sr.host || !sr.host.isConnected) {
+        try { obs.disconnect(); } catch {}
+        shadowObservers.delete(sr);
+      }
+    }
+  }
+
+  const MAX_CORS_CSS_ENTRIES = 48;
+  const MAX_CORS_FAILED_ENTRIES = 128;
   const corsCssMap = new Map();
   const corsPending = new Set();
   const corsFailed = new Set();
@@ -258,6 +283,11 @@
   }
 
   function clearShadowRoot(sr) {
+    const obs = shadowObservers.get(sr);
+    if (obs) {
+      try { obs.disconnect(); } catch {}
+      shadowObservers.delete(sr);
+    }
     try {
       cssEngine.clearRoot(sr);
       media.clearMediaInRoot(sr);
@@ -309,8 +339,13 @@
           (resp) => {
             corsPending.delete(href);
             if (chrome.runtime?.lastError || !resp || !resp.ok || typeof resp.css !== "string") {
+              if (corsFailed.size >= MAX_CORS_FAILED_ENTRIES) corsFailed.clear();
               corsFailed.add(href);
               return;
+            }
+            if (corsCssMap.size >= MAX_CORS_CSS_ENTRIES) {
+              const oldest = corsCssMap.keys().next().value;
+              corsCssMap.delete(oldest);
             }
             corsCssMap.set(href, resp.css);
             scheduleEvaluate(30);
@@ -318,6 +353,7 @@
         );
       } catch {
         corsPending.delete(href);
+        if (corsFailed.size >= MAX_CORS_FAILED_ENTRIES) corsFailed.clear();
         corsFailed.add(href);
       }
     }
@@ -429,6 +465,7 @@
   //  Shadow DOM Pipeline (Per-Shadow-Root Dark/Light Check)
   // ═══════════════════════════════════
   function processAllShadowRoots() {
+    pruneDetachedShadowRoots();
     const roots = discoverShadowRoots(document);
     for (const sr of roots) {
       // Suppress our styles inside this shadow root during its own theme check
@@ -460,14 +497,14 @@
   }
 
   function observeShadowRoot(sr) {
-    if (observedShadowRoots.has(sr)) return;
-    observedShadowRoots.add(sr);
+    if (shadowObservers.has(sr)) return;
     try {
       const obs = new MutationObserver(() => {
-        if (!darkEnabled || strategy !== "auto") return;
+        if (isApplying || !darkEnabled || strategy !== "auto") return;
         scheduleMutationPass();
       });
       obs.observe(sr, { childList: true, subtree: true, attributes: true, attributeFilter: ["style", "class"] });
+      shadowObservers.set(sr, obs);
     } catch {}
   }
 
@@ -583,11 +620,19 @@
       // Case B: Page is currently light/mixed — check if it has a native @media (prefers-color-scheme: dark) theme!
       const extraCssTexts = Array.from(corsCssMap.values());
       if (tryActivateNativeDark(extraCssTexts)) {
+        // Save the verified native style text, clear any stale dynamic data-sl-* attributes/styles,
+        // then re-attach only the clean native dark style.
+        const nativeCss = document.getElementById(cssEngine.NATIVE_STYLE_ID)?.textContent || "";
         document.documentElement.classList.remove("sl-dark-active");
-        // Remove dynamic/base full sheets while preserving #superlevels-darkmode-native
-        document.getElementById(cssEngine.BASE_STYLE_ID)?.remove();
-        document.getElementById(cssEngine.DYNAMIC_STYLE_ID)?.remove();
+        cssEngine.clearRoot(document);
         media.clearMediaInRoot(document);
+        if (nativeCss) {
+          const nativeEl = document.createElement("style");
+          nativeEl.id = cssEngine.NATIVE_STYLE_ID;
+          nativeEl.setAttribute("data-sl-internal", "1");
+          nativeEl.textContent = nativeCss;
+          (document.head || document.documentElement).appendChild(nativeEl);
+        }
 
         // Tame any remaining light islands & light Shadow DOMs on top of native dark
         const postIslands = detect.findLightIslands(document, color);
@@ -612,7 +657,7 @@
         requestCorsStylesheets(result.corsHrefs);
       }
 
-      cssEngine.applyComputedFallback(document, color, { maxNodes: 800 });
+      cssEngine.applyComputedFallback(document, color, { maxNodes: 2400 });
       media.processMediaInRoot(document, { colorApi: color });
       processAllShadowRoots();
 
@@ -648,7 +693,7 @@
     try {
       if (modeApplied === "dynamic") {
         cssEngine.applyInlineStylesInRoot(document, color);
-        cssEngine.applyComputedFallback(document, color, { maxNodes: 500 });
+        cssEngine.applyComputedFallback(document, color, { maxNodes: 1200 });
         media.processMediaInRoot(document, { colorApi: color });
       } else if (modeApplied === "dark-untouched" || modeApplied === "dark-islands") {
         const islands = detect.findLightIslands(document, color);
@@ -687,6 +732,10 @@
       rootAttrObserver = null;
       bodyObserver?.disconnect();
       bodyObserver = null;
+      for (const obs of shadowObservers.values()) {
+        try { obs.disconnect(); } catch {}
+      }
+      shadowObservers.clear();
       if (evaluateTimer) {
         clearTimeout(evaluateTimer);
         evaluateTimer = 0;
