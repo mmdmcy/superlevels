@@ -355,9 +355,9 @@
   }
 
   function relativeLuminance(rgba, colorApi) {
-    if (colorApi && typeof colorApi.relativeLuminance === "function") {
+    if (colorApi && typeof colorApi.relativeLuminance === "function" && rgba) {
       try {
-        const lum = colorApi.relativeLuminance(rgba);
+        const lum = colorApi.relativeLuminance(rgba.r, rgba.g, rgba.b);
         if (Number.isFinite(lum)) return clamp01(lum);
       } catch {
         // Fallback below.
@@ -368,12 +368,17 @@
 
   function getOklchLightness(rgba, colorApi) {
     if (!colorApi || !rgba) return null;
-    const fn = colorApi.toOklch || colorApi.srgbToOklch;
-    if (typeof fn !== "function") return null;
     try {
-      const res = fn(rgba);
-      if (res && Number.isFinite(res.l)) return res.l;
-      if (res && Number.isFinite(res.L)) return res.L;
+      if (typeof colorApi.rgbToOklch === "function") {
+        const res = colorApi.rgbToOklch(rgba.r, rgba.g, rgba.b);
+        if (Array.isArray(res) && Number.isFinite(res[0])) return res[0];
+      }
+      const fn = colorApi.toOklch || colorApi.srgbToOklch;
+      if (typeof fn === "function") {
+        const res = fn(rgba);
+        if (res && Number.isFinite(res.l)) return res.l;
+        if (res && Number.isFinite(res.L)) return res.L;
+      }
     } catch {
       return null;
     }
@@ -794,40 +799,67 @@
     const trimmed = branch.trim();
     if (!/prefers-color-scheme/i.test(trimmed)) return null;
 
-    // Ignore negated media queries: "not (prefers-color-scheme: dark)",
+    // Ignore negated dark media queries: "not (prefers-color-scheme: dark)",
     // "not all and (prefers-color-scheme: dark)", "not screen and (...)"
-    if (/^not\b/i.test(trimmed)) return null;
+    // while allowing "not (prefers-color-scheme: light)".
+    const notLightRe = /\bnot\s*\(\s*prefers-color-scheme\s*:\s*light\s*\)/gi;
+    const hasNotLight = notLightRe.test(trimmed);
+    notLightRe.lastIndex = 0;
+
+    if (!hasNotLight && /^not\b/i.test(trimmed)) return null;
     if (/\bnot\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/i.test(trimmed)) {
       return null;
     }
 
-    // Must explicitly match prefers-color-scheme: dark.
+    // Must explicitly match prefers-color-scheme: dark OR not (prefers-color-scheme: light).
     const darkFeatureRe = /\(\s*prefers-color-scheme\s*:\s*dark\s*\)/gi;
-    if (!darkFeatureRe.test(trimmed)) return null;
+    const hasDark = darkFeatureRe.test(trimmed);
     darkFeatureRe.lastIndex = 0;
+    if (!hasDark && !hasNotLight) return null;
 
-    // Handle "A or (prefers-color-scheme: dark)" -> unconditionally active.
+    // Handle standalone "A or (prefers-color-scheme: dark)" (ONLY when not coupled with `and`)
     if (
-      /\bor\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/i.test(trimmed) ||
-      /\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*or\b/i.test(trimmed)
+      !/\band\b/i.test(trimmed) &&
+      (/\bor\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)/i.test(trimmed) ||
+        /\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*or\b/i.test(trimmed))
     ) {
       return "";
     }
 
-    let cleaned = trimmed.replace(darkFeatureRe, "");
-    // Clean dangling logical operators left by removal.
-    cleaned = cleaned.replace(/\(\s*\)/g, "");
-    cleaned = cleaned.replace(/\band\s+and\b/gi, "and");
-    cleaned = cleaned.replace(/^\s*and\b/i, "");
-    cleaned = cleaned.replace(/\band\s*$/i, "");
-    cleaned = cleaned.replace(/\s{2,}/g, " ").trim();
+    let cleaned = trimmed.replace(darkFeatureRe, "").replace(notLightRe, "");
+    // Clean dangling logical operators left by removal (including inside nested parens).
+    for (let pass = 0; pass < 3; pass++) {
+      cleaned = cleaned
+        .replace(/\(\s*\)/g, "")
+        .replace(/\(\s*(?:and|or)\b/gi, "(")
+        .replace(/\b(?:and|or)\s*\)/gi, ")")
+        .replace(/\b(?:and|or)\s+(?:and|or)\b/gi, "and")
+        .replace(/^\s*(?:and|or)\b/i, "")
+        .replace(/\b(?:and|or)\s*$/i, "")
+        .replace(/\s{2,}/g, " ")
+        .trim();
+    }
 
-    if (/^\(\s*(.+)\s*\)$/.test(cleaned)) {
+    while (/^\(\s*(.+)\s*\)$/.test(cleaned)) {
       const inner = cleaned.slice(1, -1).trim();
-      // Only unwrap redundant outer parens if balanced and starts with '('.
       if (inner.startsWith("(") && inner.endsWith(")")) {
-        cleaned = inner;
+        // Verify outer parens actually match each other before unwrapping
+        let depth = 0;
+        let wrapsAll = true;
+        for (let i = 0; i < cleaned.length; i++) {
+          if (cleaned[i] === "(") depth++;
+          else if (cleaned[i] === ")") depth--;
+          if (depth === 0 && i < cleaned.length - 1) {
+            wrapsAll = false;
+            break;
+          }
+        }
+        if (wrapsAll) {
+          cleaned = inner;
+          continue;
+        }
       }
+      break;
     }
 
     if (!cleaned || /^all$/i.test(cleaned)) {
@@ -857,8 +889,10 @@
   function inspectStyleRuleDeclarations(selector, body, stats) {
     stats.ruleCount++;
     const selList = selector.toLowerCase();
+    // Match unconditional root targets (including :where(:root) / :is(:root)), but avoid
+    // class/attribute-gated selectors like html.dark or html[data-theme="dark"] unless matched
     const isRootTarget =
-      /(?:^|[\s,>~+])(?::root|html|body|:host)\b/.test(selList) ||
+      /(?:^|[\s,>~+(])(?::root|html|body|:host)(?=$|[\s,>~+)])/.test(selList) ||
       /\[data-theme\b/.test(selList);
 
     const decls = body.split(";");
@@ -954,7 +988,7 @@
     if (typeof cssText !== "string" || !cssText.trim()) {
       return { hasNativeDark: false, cssText: "", ruleCount: 0 };
     }
-    if (!/prefers-color-scheme\s*:\s*dark/i.test(cssText)) {
+    if (!/prefers-color-scheme\s*:\s*(?:dark|light)/i.test(cssText)) {
       return { hasNativeDark: false, cssText: "", ruleCount: 0 };
     }
     const stripped = stripCssComments(cssText);
@@ -990,24 +1024,45 @@
 
   function extractNativeDarkRules(doc, extraCssTexts = []) {
     const chunks = [];
-    if (doc && doc.styleSheets) {
-      for (const sheet of doc.styleSheets) {
-        if (!sheet || sheet.disabled) continue;
-        if (isInternalElement(sheet.ownerNode)) continue;
-        let rules = null;
-        try {
-          rules = sheet.cssRules;
-        } catch {
-          // Cross-origin stylesheet; caller can supply text via extraCssTexts.
+    function collectSheetDarkRules(sheet, depth) {
+      if (!sheet || sheet.disabled || depth > 4) return;
+      if (isInternalElement(sheet.ownerNode)) return;
+      let rules = null;
+      try {
+        rules = sheet.cssRules;
+      } catch {
+        return;
+      }
+      if (!rules) return;
+      for (const rule of rules) {
+        if (!rule) continue;
+        if (rule.type === 3 && rule.styleSheet) {
+          const mediaText = rule.media && rule.media.mediaText ? String(rule.media.mediaText) : "";
+          if (/prefers-color-scheme\s*:\s*(?:dark|light)/i.test(mediaText)) {
+            const subChunks = [];
+            try {
+              for (const sr of rule.styleSheet.cssRules || []) {
+                if (sr && typeof sr.cssText === "string") subChunks.push(sr.cssText);
+              }
+            } catch {}
+            if (subChunks.length > 0) {
+              chunks.push(`@media ${mediaText} {\n${subChunks.join("\n")}\n}`);
+            }
+          } else {
+            collectSheetDarkRules(rule.styleSheet, depth + 1);
+          }
           continue;
         }
-        if (!rules) continue;
-        for (const rule of rules) {
-          if (!rule || typeof rule.cssText !== "string") continue;
-          if (/prefers-color-scheme\s*:\s*dark/i.test(rule.cssText)) {
-            chunks.push(rule.cssText);
-          }
+        if (typeof rule.cssText !== "string") continue;
+        if (/prefers-color-scheme\s*:\s*(?:dark|light)/i.test(rule.cssText)) {
+          chunks.push(rule.cssText);
         }
+      }
+    }
+
+    if (doc && doc.styleSheets) {
+      for (const sheet of doc.styleSheets) {
+        collectSheetDarkRules(sheet, 0);
       }
     }
     if (Array.isArray(extraCssTexts)) {
@@ -1042,9 +1097,9 @@
     }
     if (typeof el.querySelectorAll === "function") {
       const descendants = el.querySelectorAll(
-        "p, span, a, h1, h2, h3, td, li, label"
+        "p, span, a, h1, h2, h3, td, th, li, label, div, button, input"
       );
-      const limit = Math.min(descendants.length, 4);
+      const limit = Math.min(descendants.length, 16);
       for (let i = 0; i < limit; i++) {
         const d = descendants[i];
         if (!d || !(d.textContent || "").trim()) continue;
@@ -1066,10 +1121,10 @@
     if (!win || typeof win.getComputedStyle !== "function") return [];
     const colorApi = getActiveColorApi(explicitColorApi);
 
-    const MAX_CANDIDATES = 400;
+    const MAX_CANDIDATES = 900;
     const MAX_ISLANDS = 40;
     const candidates = doc.querySelectorAll(
-      "div, section, article, aside, main, table, form, iframe"
+      "div, section, article, aside, main, table, thead, form, iframe, dialog"
     );
     const islands = [];
     const scanCount = Math.min(candidates.length, MAX_CANDIDATES);
@@ -1314,7 +1369,14 @@
       const tag = (el.tagName || "").toUpperCase();
       if (MEDIA_TAGS.has(tag) || SKIP_TAGS.has(tag)) continue;
       const style = win.getComputedStyle(el);
-      if (!style) continue;
+      if (
+        !style ||
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        (style.opacity !== "" && style.opacity !== undefined && parseFloat(style.opacity) < 0.05)
+      ) {
+        continue;
+      }
       const layer = sampleElementBgLayer(style, colorApi);
       if (layer.a > 0.02) {
         acc = compositeOver(acc, layer);
@@ -1551,6 +1613,9 @@
     const cssScheme = parseColorSchemeValue(htmlStyle.colorScheme || "");
     if (!cssScheme.isNormal) {
       schemeInfo = cssScheme;
+    } else {
+      const bodyScheme = parseColorSchemeValue(bodyStyle.colorScheme || "");
+      if (!bodyScheme.isNormal) schemeInfo = bodyScheme;
     }
     const schemeDarkActive =
       schemeInfo.isDarkOnly || (schemeInfo.hasDark && osPrefersDark);

@@ -777,3 +777,30 @@ test("mapForeground enforces APCA/WCAG contrast floor for neutral and elevated-s
     assert.ok(Math.abs(color.apcaLc(res.rgb, elevatedCard)) >= 55);
   }
 });
+
+test("mapForeground darkens downward (never white-on-white) when explicit refBgRgb is light", () => {
+  const paleMint = [224, 242, 242]; // #e0f2f2
+  for (const hex of ["#888888", "#cccccc", "#ffffff", "#d97706"]) {
+    const res = color.mapForeground(color.parseColor(hex), paleMint);
+    assert.equal(res.changed, true, `${hex} on pale mint should adjust`);
+    const [L] = color.rgbToOklch(...res.rgb);
+    assert.ok(L < 0.55, `${hex} mapped too light (L=${L}) on light surface`);
+    assert.ok(color.wcagContrast(res.rgb, paleMint) >= 4.5, `WCAG too low for ${hex}`);
+    assert.ok(Math.abs(color.apcaLc(res.rgb, paleMint)) >= 55, `APCA too low for ${hex}`);
+  }
+});
+
+test("mapBackground does not amplify chroma on faint pastels and transformShadow darkens large inset fills as backgrounds", () => {
+  const faintMint = color.parseColor("#e8f5f5");
+  const [, origC] = color.rgbToOklch(faintMint.r, faintMint.g, faintMint.b);
+  const mappedMint = color.mapBackground(faintMint);
+  assert.equal(mappedMint.changed, true);
+  const [mL, mC] = color.rgbToOklch(...mappedMint.rgb);
+  assert.ok(mL < 0.30, `faint mint mapped too bright: L=${mL}`);
+  assert.ok(mC <= origC + 0.002, `faint mint chroma amplified: orig=${origC}, mapped=${mC}`);
+
+  // Bootstrap/UXCore inset 9999px row fill maps as background (#141519), not light gray border
+  const insetFill = color.transformShadow("inset 0 0 0 9999px #ffffff");
+  assert.equal(insetFill.changed, true);
+  assert.equal(insetFill.css, "inset 0 0 0 9999px #141519");
+});

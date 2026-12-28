@@ -850,3 +850,17 @@ test("detectPageTheme short-circuits real X-Dim style ID #x-dim-base-ext", () =>
   assert.equal(res.verdict, "dark");
   assert.equal(res.reason, "superlevels-builtin-dark");
 });
+
+test("extractPrefersDarkFromCssText handles double parens, :where(:root), and not (prefers-color-scheme: light)", () => {
+  const doubleParen =
+    "@media ((prefers-color-scheme: dark) and (min-width: 768px)) { :where(:root) { --bg: #111; background: #111; color: #eee; } }";
+  const r1 = extractPrefersDarkFromCssText(doubleParen);
+  assert.equal(r1.hasNativeDark, true);
+  assert.ok(r1.cssText.includes("@media (min-width: 768px)"), r1.cssText);
+  assert.doesNotMatch(r1.cssText, /\(\s*and\b/);
+
+  const notLight = "@media not (prefers-color-scheme: light) { :root { background: #111; color: #eee; } }";
+  const r2 = extractPrefersDarkFromCssText(notLight);
+  assert.equal(r2.hasNativeDark, true);
+  assert.ok(r2.cssText.includes("background: #111"), r2.cssText);
+});

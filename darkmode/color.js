@@ -1245,7 +1245,7 @@
     if (L <= 0.42) return makeMapResult(false, [r, g, b], a);
 
     // Vibrant brand CTA: preserve brand identity, cap L <= 0.52 and C <= 0.20 at exact hue h
-    if (C >= 0.10 && L <= 0.65) {
+    if (C >= 0.10 && L <= 0.70) {
       if (L <= 0.52 && C <= 0.20) return makeMapResult(false, [r, g, b], a);
       const newL = Math.min(L, 0.52);
       const newC = Math.min(C, 0.20);
@@ -1263,8 +1263,8 @@
       const newC = 0.008 + 0.014 * tPow;
       rgb = oklchToSrgb(newL, newC, 272 * DEG_TO_RAD);
     } else {
-      // Pastel tinted surface -> calm hue-preserved dark tint
-      const newC = clamp(C * 0.65, 0.022, 0.055);
+      // Pastel tinted surface -> calm hue-preserved dark tint without amplifying faint chroma
+      const newC = clamp(Math.min(C, Math.max(0.012, C * 0.65)), 0.012, 0.055);
       rgb = oklchToSrgb(newL, newC, hRad);
     }
 
@@ -1285,9 +1285,39 @@
     const C = oklch[1];
     const hRad = oklch[2];
 
-    // Already light: leave untouched unless an explicit elevated background fails contrast
+    const meets = (candidate) =>
+      Math.abs(apcaLc(candidate, bg)) >= 55 && wcagContrast(candidate, bg) >= 4.5;
+
+    // Explicit light background (e.g. preserved bright badge/button or un-darkened surface):
+    // NEVER push foreground upward to white; keep dark text or darken downward to readable dark ink.
+    if (refBgRgb) {
+      const bgL = rgbToOklch(bg[0], bg[1], bg[2])[0];
+      if (bgL > 0.58) {
+        if (meets([r, g, b])) return makeMapResult(false, [r, g, b], a);
+        const darkC = C < 0.035 ? 0.0085 : Math.min(C, 0.14);
+        const darkH = C < 0.035 ? 265 * DEG_TO_RAD : hRad;
+        let lo = 0.14;
+        let hi = Math.min(L, 0.58);
+        let bestRgb = oklchToSrgb(lo, darkC, darkH);
+        if (hi > lo) {
+          for (let i = 0; i < 16; i++) {
+            const mid = (lo + hi) * 0.5;
+            const cand = oklchToSrgb(mid, darkC, darkH);
+            if (meets(cand)) {
+              bestRgb = cand;
+              lo = mid;
+            } else {
+              hi = mid;
+            }
+          }
+        }
+        return makeMapResult(true, bestRgb, a);
+      }
+    }
+
+    // Already light: leave untouched unless an explicit elevated dark background fails contrast
     if (L >= 0.72) {
-      if (!refBgRgb || (Math.abs(apcaLc([r, g, b], bg)) >= 55 && wcagContrast([r, g, b], bg) >= 4.5)) {
+      if (!refBgRgb || meets([r, g, b])) {
         return makeMapResult(false, [r, g, b], a);
       }
       // Lift lightness along the same hue (or cool neutral) to satisfy contrast on elevated dark cards
@@ -1299,7 +1329,7 @@
       for (let i = 0; i < 16; i++) {
         const mid = (lo + hi) * 0.5;
         const cand = oklchToSrgb(mid, liftC, liftH);
-        if (Math.abs(apcaLc(cand, bg)) >= 55 && wcagContrast(cand, bg) >= 4.5) {
+        if (meets(cand)) {
           bestRgb = cand;
           hi = mid;
         } else {
@@ -1310,7 +1340,7 @@
     }
 
     // If caller supplied an explicit reference background and contrast is already strong, leave untouched
-    if (refBgRgb && Math.abs(apcaLc([r, g, b], bg)) >= 55 && wcagContrast([r, g, b], bg) >= 4.5) {
+    if (refBgRgb && meets([r, g, b])) {
       return makeMapResult(false, [r, g, b], a);
     }
 
@@ -1320,14 +1350,14 @@
       let rgb = oklchToSrgb(newL, 0.0085, 265 * DEG_TO_RAD);
       // When mapping against an explicit elevated/custom background, enforce contrast floor
       // so muted grays never drop below readable contrast on elevated dark cards or pills.
-      if (refBgRgb && (Math.abs(apcaLc(rgb, bg)) < 55 || wcagContrast(rgb, bg) < 4.5)) {
+      if (refBgRgb && !meets(rgb)) {
         let lo = newL;
         let hi = 0.98;
         let bestRgb = oklchToSrgb(hi, 0.0085, 265 * DEG_TO_RAD);
         for (let i = 0; i < 16; i++) {
           const mid = (lo + hi) * 0.5;
           const cand = oklchToSrgb(mid, 0.0085, 265 * DEG_TO_RAD);
-          if (Math.abs(apcaLc(cand, bg)) >= 55 && wcagContrast(cand, bg) >= 4.5) {
+          if (meets(cand)) {
             bestRgb = cand;
             hi = mid;
           } else {
@@ -1340,8 +1370,6 @@
     }
 
     // Chromatic text: preserve exact hue h, binary-search L' in [max(L, 0.66), 0.92]
-    const meets = (candidate) =>
-      Math.abs(apcaLc(candidate, bg)) >= 55 && wcagContrast(candidate, bg) >= 4.5;
 
     let lo = Math.max(L, 0.66);
     let hi = 0.92;
@@ -1624,6 +1652,25 @@
         outLayers.push(layer);
         continue;
       }
+      let hasInset = false;
+      const lengthsPx = [];
+      for (let j = 0; j < tokens.length; j++) {
+        const lower = tokens[j].text.toLowerCase();
+        if (lower === "inset") {
+          hasInset = true;
+        } else {
+          const lm = /^([+-]?\d+(?:\.\d+)?)(px|rem|em|vw|vh|%)?$/i.exec(lower);
+          if (lm) {
+            const val = parseFloat(lm[1]);
+            const unit = lm[2] || "px";
+            const px = unit === "rem" || unit === "em" ? val * 16 : val;
+            lengthsPx.push(px);
+          }
+        }
+      }
+      // Large inset shadow fills (e.g. Bootstrap/UXCore `inset 0 0 0 9999px #e0f2f2`) act as backgrounds, not borders!
+      const isInsetBgFill = hasInset && lengthsPx.length >= 4 && Math.abs(lengthsPx[3]) >= 40;
+
       let layerOut = layer;
       for (let j = 0; j < tokens.length; j++) {
         const tok = tokens[j];
@@ -1634,7 +1681,10 @@
         if (parsed.a > 0.01) {
           const L = rgbToOklch(parsed.r, parsed.g, parsed.b)[0];
           let replacement = null;
-          if (L < 0.35) {
+          if (isInsetBgFill) {
+            const mapped = mapBackground(parsed);
+            if (mapped.changed) replacement = mapped.css;
+          } else if (L < 0.35) {
             if (parsed.a < 0.35) {
               const boostedA = Math.min(parsed.a * 1.4, 0.55);
               replacement = formatRgba(parsed.r, parsed.g, parsed.b, boostedA);

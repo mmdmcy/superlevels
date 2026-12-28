@@ -993,3 +993,50 @@ test("serializeStyleSheet recovers CSSOM pending-substitution loss and preserves
   const pass1 = cssEngine.applyDynamicToRoot(doc, color);
   assert.deepEqual(pass1.corsHrefs, ["https://cdn.example.com/vector.css"]);
 });
+
+test("rewriteCssText preserves cascade order for dark/transparent variants, custom prop overrides, HSL triplets & color-mix vars", () => {
+  const input = `
+    :root {
+      --bg: #ffffff;
+      --surface-hsl: 0 0% 100%;
+      --row-hover: color-mix(in srgb, var(--brand) 12%, white);
+    }
+    [data-theme="dark"] { --bg: #111111; }
+    .btn { background-color: #ffffff; color: #222222; }
+    .btn.primary { background-color: #004d4e; color: #ffffff; }
+    .btn-ghost { background-color: transparent; }
+    .card { background: hsl(var(--surface-hsl)); }
+    tr:hover { background-color: var(--row-hover); }
+  `;
+  const res = cssEngine.rewriteCssText(input, color);
+  assert.ok(res.css.includes("--bg: #141519;"), res.css);
+  assert.ok(res.css.includes('[data-theme="dark"] { --bg: #111111; }'), res.css);
+  assert.ok(res.css.includes(".btn.primary { background-color: #004d4e; color: #ffffff; }"), res.css);
+  assert.ok(res.css.includes(".btn-ghost { background-color: transparent; }"), res.css);
+  assert.ok(!res.css.includes("--surface-hsl: 0 0% 100%"), res.css);
+  assert.match(res.css, /--surface-hsl:\s*\d+(?:\.\d+)?\s+\d+(?:\.\d+)?%\s+\d+(?:\.\d+)?%;/);
+  assert.ok(res.css.includes("--row-hover: color-mix(in srgb, var(--brand) 12%, #141519);"), res.css);
+});
+
+test("applyComputedFallback escalates unconditionally when author !important defeats data-sl-bg and suspendInlineOverrides restores cleanly", () => {
+  const stickyTh = createMockElement("th", {
+    // Simulate author !important rule keeping computed bg pure white even after data-sl-bg is set
+    computed: { backgroundColor: "rgb(255, 255, 255)", color: "rgb(220, 224, 230)" },
+    text: "Name",
+  });
+  const doc = createMockDocument({ bodyChildren: [stickyTh] });
+  // hasCascadeLayers is false (no @layer), yet escalation MUST still run!
+  cssEngine.applyComputedFallback(doc, color, { maxNodes: 200, hasCascadeLayers: false });
+  assert.equal(stickyTh.getAttribute("data-sl-esc"), "1");
+  assert.equal(stickyTh.style.getPropertyValue("background-color"), "#141519");
+
+  // suspendInlineOverrides temporarily restores original inline state for clean theme detection
+  const restore = cssEngine.suspendInlineOverrides(doc);
+  assert.equal(stickyTh.style.getPropertyValue("background-color"), "");
+  restore();
+  assert.equal(stickyTh.style.getPropertyValue("background-color"), "#141519");
+
+  cssEngine.clearRoot(doc);
+  assert.equal(stickyTh.hasAttribute("data-sl-esc"), false);
+  assert.equal(stickyTh.style.getPropertyValue("background-color"), "");
+});

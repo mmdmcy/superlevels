@@ -53,6 +53,9 @@
   let mutationBurstCount = 0;
   let mutationBurstReset = 0;
   let hasCascadeLayers = false;
+  let lastCssomSignature = "";
+  let interactionCheckAt = 0;
+  let interactionListenerBound = false;
   let isApplying = false;
 
   const MAX_DIRTY_ROOTS = 80;
@@ -388,9 +391,87 @@
     }
   }
 
+  function computeCssomSignature(doc) {
+    let sheetCount = 0;
+    let totalRules = 0;
+    let corsCount = 0;
+    let tailLen = 0;
+    try {
+      const sheets = doc && doc.styleSheets;
+      if (sheets) {
+        for (let i = 0; i < sheets.length; i++) {
+          const s = sheets[i];
+          const owner = s && s.ownerNode;
+          if (owner && typeof owner.id === "string" && (owner.id.startsWith("superlevels-") || owner.id.startsWith("sl-"))) {
+            continue;
+          }
+          if (!s || s.disabled) continue;
+          sheetCount++;
+          try {
+            const rules = s.cssRules;
+            const len = rules ? rules.length : 0;
+            totalRules += len;
+            if (len > 0) tailLen = (tailLen * 31 + (rules[len - 1].cssText || "").length) | 0;
+          } catch {
+            corsCount++;
+          }
+        }
+      }
+    } catch {}
+    let adoptedCount = 0;
+    let adoptedRules = 0;
+    try {
+      const adopted = doc && doc.adoptedStyleSheets;
+      if (adopted && adopted.length) {
+        adoptedCount = adopted.length;
+        for (let i = 0; i < adopted.length; i++) {
+          try {
+            adoptedRules += adopted[i]?.cssRules?.length || 0;
+          } catch {}
+        }
+      }
+    } catch {}
+    return `${sheetCount}:${totalRules}:${corsCount}:${adoptedCount}:${adoptedRules}:${tailLen}`;
+  }
+
+  function syncDynamicIfCssomChanged() {
+    if (modeApplied !== "dynamic") return false;
+    const sig = computeCssomSignature(document);
+    if (sig === lastCssomSignature) return false;
+    lastCssomSignature = sig;
+    const result = cssEngine.applyDynamicToRoot(document, color, { corsCssMap });
+    hasCascadeLayers = Boolean(result.hasCascadeLayers);
+    if (result.corsHrefs && result.corsHrefs.length) {
+      requestCorsStylesheets(result.corsHrefs);
+    }
+    if (result.cssChanged && typeof cssEngine.clearFallbackOverrides === "function") {
+      cssEngine.clearFallbackOverrides(document);
+    }
+    return Boolean(result.cssChanged);
+  }
+
+  function onInteractionCssomCheck() {
+    if (isApplying || !darkEnabled || strategy !== "auto" || modeApplied !== "dynamic") return;
+    const now = Date.now();
+    if (now - interactionCheckAt < 500) return;
+    interactionCheckAt = now;
+    if (computeCssomSignature(document) !== lastCssomSignature) {
+      scheduleMutationPass();
+    }
+  }
+
   // ═══════════════════════════════════
   //  Synchronous Self-Style Suppression for Clean Detection
   // ═══════════════════════════════════
+  function createNoTransitionStyle() {
+    const s = document.createElement("style");
+    s.id = "superlevels-darkmode-notrans";
+    s.setAttribute("data-sl-internal", "1");
+    s.textContent = "*, *::before, *::after { transition: none !important; }";
+    (document.head || document.documentElement)?.appendChild(s);
+    return s;
+  }
+
   function withOwnStylesDisabled(fn) {
     const ids = [
       CURTAIN_ID,
@@ -409,15 +490,27 @@
     }
     const hadActive = document.documentElement.classList.contains("sl-dark-active");
     if (hadActive) document.documentElement.classList.remove("sl-dark-active");
+    const restoreInline =
+      typeof cssEngine.suspendInlineOverrides === "function"
+        ? cssEngine.suspendInlineOverrides(document)
+        : null;
+    // Cancel active CSS color/background transitions synchronously so getComputedStyle()
+    // reads the true underlying page color instead of a mid-transition dark value from our own sheet!
+    const noTrans = createNoTransitionStyle();
     try {
       return fn();
     } finally {
+      if (restoreInline) restoreInline();
       if (hadActive) document.documentElement.classList.add("sl-dark-active");
       for (const [sheet, wasDisabled] of saved) {
         try {
           sheet.disabled = wasDisabled;
         } catch {}
       }
+      // Flush restored styles BEFORE removing noTrans so elements with CSS transitions
+      // snap back cleanly instead of flashing white->dark over 300ms!
+      try { void document.documentElement.offsetHeight; } catch {}
+      noTrans?.remove();
     }
   }
 
@@ -462,6 +555,11 @@
     }
     const hadActive = document.documentElement.classList.contains("sl-dark-active");
     if (hadActive) document.documentElement.classList.remove("sl-dark-active");
+    const restoreInline =
+      typeof cssEngine.suspendInlineOverrides === "function"
+        ? cssEngine.suspendInlineOverrides(document)
+        : null;
+    const noTrans = createNoTransitionStyle();
     if (nativeEl.sheet) nativeEl.sheet.disabled = false;
 
     try {
@@ -475,12 +573,15 @@
       verifiedDark =
         probe.verdict === "dark" && textReadable && viewportDarkEnough && contentDarkEnough;
     } finally {
+      if (restoreInline) restoreInline();
       if (hadActive) document.documentElement.classList.add("sl-dark-active");
       for (const [sheet, wasDisabled] of saved) {
         try {
           sheet.disabled = wasDisabled;
         } catch {}
       }
+      try { void document.documentElement.offsetHeight; } catch {}
+      noTrans?.remove();
     }
 
     if (!verifiedDark) {
@@ -565,16 +666,16 @@
       container.appendChild(style);
     }
     style.textContent = `
-      [data-sl-bg] { background-color: var(--sl-bg) !important; }
-      [data-sl-fg] { color: var(--sl-fg) !important; }
-      [data-sl-fg-fill] { -webkit-text-fill-color: var(--sl-fg) !important; }
-      [data-sl-bd] { border-color: var(--sl-bd) !important; }
-      [data-sl-bd-t] { border-top-color: var(--sl-bd-t) !important; }
-      [data-sl-bd-r] { border-right-color: var(--sl-bd-r) !important; }
-      [data-sl-bd-b] { border-bottom-color: var(--sl-bd-b) !important; }
-      [data-sl-bd-l] { border-left-color: var(--sl-bd-l) !important; }
-      [data-sl-bgi] { background-image: var(--sl-bgi) !important; }
-      [data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }
+      [data-sl-bg][data-sl-bg][data-sl-bg] { background-color: var(--sl-bg) !important; }
+      [data-sl-fg][data-sl-fg][data-sl-fg] { color: var(--sl-fg) !important; }
+      [data-sl-fg-fill][data-sl-fg-fill][data-sl-fg-fill] { -webkit-text-fill-color: var(--sl-fg) !important; }
+      [data-sl-bd][data-sl-bd][data-sl-bd] { border-color: var(--sl-bd) !important; }
+      [data-sl-bd-t][data-sl-bd-t][data-sl-bd-t] { border-top-color: var(--sl-bd-t) !important; }
+      [data-sl-bd-r][data-sl-bd-r][data-sl-bd-r] { border-right-color: var(--sl-bd-r) !important; }
+      [data-sl-bd-b][data-sl-bd-b][data-sl-bd-b] { border-bottom-color: var(--sl-bd-b) !important; }
+      [data-sl-bd-l][data-sl-bd-l][data-sl-bd-l] { border-left-color: var(--sl-bd-l) !important; }
+      [data-sl-bgi][data-sl-bgi][data-sl-bgi] { background-image: var(--sl-bgi) !important; }
+      [data-sl-shadow][data-sl-shadow][data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }
       [data-sl-media="invert-mono"] { filter: invert(1) hue-rotate(180deg) brightness(0.92) !important; }
       [data-sl-media="invert-diagram"] { filter: invert(0.92) hue-rotate(180deg) contrast(0.95) !important; }
       [data-sl-media="dim-bright"] { filter: brightness(0.88) contrast(0.97) !important; }
@@ -704,6 +805,7 @@
 
       const result = cssEngine.applyDynamicToRoot(document, color, { corsCssMap });
       hasCascadeLayers = Boolean(result.hasCascadeLayers);
+      lastCssomSignature = computeCssomSignature(document);
       if (result.corsHrefs && result.corsHrefs.length) {
         requestCorsStylesheets(result.corsHrefs);
       }
@@ -773,7 +875,12 @@
     isApplying = true;
     try {
       if (modeApplied === "dynamic") {
-        if (dirtyRoots && dirtyRoots.length > 0) {
+        // Restore sl-dark-active if SPA/React hydration wiped documentElement.className
+        if (document.documentElement && !document.documentElement.classList.contains("sl-dark-active")) {
+          document.documentElement.classList.add("sl-dark-active");
+        }
+        const cssomChanged = syncDynamicIfCssomChanged();
+        if (!cssomChanged && dirtyRoots && dirtyRoots.length > 0) {
           for (let i = 0; i < dirtyRoots.length; i++) {
             cssEngine.applyInlineStylesInRoot(dirtyRoots[i], color);
           }
@@ -831,6 +938,7 @@
       if (isApplying || !darkEnabled || strategy !== "auto" || modeApplied !== "dynamic" || !document.body) return;
       isApplying = true;
       try {
+        syncDynamicIfCssomChanged();
         cssEngine.applyComputedFallback(document, color, {
           maxNodes: 1500,
           viewportOnly: true,
@@ -864,6 +972,11 @@
         window.removeEventListener("scroll", onScrollSweep);
         scrollListenerBound = false;
       }
+      if (interactionListenerBound) {
+        document.removeEventListener("pointerover", onInteractionCssomCheck, true);
+        document.removeEventListener("focusin", onInteractionCssomCheck, true);
+        interactionListenerBound = false;
+      }
       if (evaluateTimer) {
         clearTimeout(evaluateTimer);
         evaluateTimer = 0;
@@ -885,6 +998,11 @@
     if (!scrollListenerBound) {
       window.addEventListener("scroll", onScrollSweep, { passive: true });
       scrollListenerBound = true;
+    }
+    if (!interactionListenerBound) {
+      document.addEventListener("pointerover", onInteractionCssomCheck, { passive: true, capture: true });
+      document.addEventListener("focusin", onInteractionCssomCheck, { passive: true, capture: true });
+      interactionListenerBound = true;
     }
 
     // 1. Watch <head> for new/changed <style>, <link rel="stylesheet"> (including preload -> stylesheet flips), <meta>
@@ -942,11 +1060,22 @@
         for (const m of mutations) {
           if (m.attributeName === "data-sl-ready") continue;
           if (m.attributeName === "class") {
-            const ext = stripOwnClasses(m.target?.className);
             if (m.target === document.documentElement) {
+              // If SPA/React hydration stripped our own sl-dark-active class, restore it immediately!
+              if (modeApplied === "dynamic" && !document.documentElement.classList.contains("sl-dark-active")) {
+                isApplying = true;
+                try {
+                  document.documentElement.classList.add("sl-dark-active");
+                } finally {
+                  drainObservers();
+                  isApplying = false;
+                }
+              }
+              const ext = stripOwnClasses(m.target?.className);
               if (ext === lastExternalHtmlClass) continue;
               lastExternalHtmlClass = ext;
             } else if (m.target === document.body) {
+              const ext = stripOwnClasses(m.target?.className);
               if (ext === lastExternalBodyClass) continue;
               lastExternalBodyClass = ext;
             }

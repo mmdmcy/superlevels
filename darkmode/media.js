@@ -820,11 +820,33 @@
         break;
       }
       out += text.slice(pos, start);
+      // For XML/SVG element tags (e.g. `<defs/>`), check if opening tag is self-closing before looking for `</defs>`.
+      if (open.startsWith("<") && !open.startsWith("<!--")) {
+        const gt = text.indexOf(">", start + open.length);
+        if (gt === -1) break;
+        const afterName = text[start + open.length];
+        if (afterName && /[a-zA-Z0-9_-]/.test(afterName)) {
+          out += text.slice(start, start + open.length);
+          pos = start + open.length;
+          continue;
+        }
+        if (text[gt - 1] === "/") {
+          pos = gt + 1;
+          continue;
+        }
+      }
       const end = hay.indexOf(close, start + open.length);
       if (end === -1) break;
       pos = end + close.length;
     }
     return out;
+  }
+
+  function readOpacityNum(style, tagStr, attrName) {
+    const raw = extractStyleProp(style, attrName) || extractAttr(tagStr, attrName);
+    if (raw === null || raw === "") return 1;
+    const n = parseFloat(raw);
+    return Number.isFinite(n) ? n : 1;
   }
 
   function classifySvgMarkup(svgText) {
@@ -917,22 +939,58 @@
       }
     }
 
-    // Inspect shape elements.
-    const tagRe = /<(path|circle|rect|line|polyline|polygon|ellipse|text|tspan)\b[^>]*>/gi;
+    // Inspect <g> containers and shape elements in document order so <g fill/stroke> inherits cleanly.
+    const tokenRe = /<(\/?)(g|path|circle|rect|line|polyline|polygon|ellipse|text|tspan)\b[^>]*>/gi;
+    const gStack = [];
     let m;
-    while ((m = tagRe.exec(cleaned)) !== null) {
-      const tagName = m[1].toLowerCase();
+    while ((m = tokenRe.exec(cleaned)) !== null) {
+      const isClose = m[1] === "/";
+      const tagName = m[2].toLowerCase();
       const tagStr = m[0];
+      const isSelfClosing = tagStr.endsWith("/>");
+
+      if (tagName === "g") {
+        if (isClose) {
+          if (gStack.length > 0) gStack.pop();
+        } else if (!isSelfClosing) {
+          const gStyle = extractAttr(tagStr, "style");
+          const gOpacity = readOpacityNum(gStyle, tagStr, "opacity");
+          const gFill = extractStyleProp(gStyle, "fill") || extractAttr(tagStr, "fill");
+          const gStroke = extractStyleProp(gStyle, "stroke") || extractAttr(tagStr, "stroke");
+          const parentG = gStack.length > 0 ? gStack[gStack.length - 1] : null;
+          gStack.push({
+            fill: gFill !== null ? gFill : parentG ? parentG.fill : null,
+            stroke: gStroke !== null ? gStroke : parentG ? parentG.stroke : null,
+            hidden: gOpacity <= 0.05 || (parentG && parentG.hidden) || /\bdisplay\s*:\s*none\b/i.test(gStyle || ""),
+          });
+        }
+        continue;
+      }
+
+      if (isClose) continue;
+      const curG = gStack.length > 0 ? gStack[gStack.length - 1] : null;
+      if (curG && curG.hidden) continue;
+
       const style = extractAttr(tagStr, "style");
-      const fillVal = extractStyleProp(style, "fill") || extractAttr(tagStr, "fill");
-      const strokeVal = extractStyleProp(style, "stroke") || extractAttr(tagStr, "stroke");
+      if (/\bdisplay\s*:\s*none\b/i.test(style || "") || /\bvisibility\s*:\s*hidden\b/i.test(style || "")) {
+        continue;
+      }
+      const elOpacity = readOpacityNum(style, tagStr, "opacity");
+      if (elOpacity <= 0.05) continue;
+      const fillOpacity = readOpacityNum(style, tagStr, "fill-opacity") * elOpacity;
+      const strokeOpacity = readOpacityNum(style, tagStr, "stroke-opacity") * elOpacity;
+
+      const ownFill = extractStyleProp(style, "fill") || extractAttr(tagStr, "fill");
+      const ownStroke = extractStyleProp(style, "stroke") || extractAttr(tagStr, "stroke");
+      const fillVal = ownFill !== null ? ownFill : curG ? curG.fill : null;
+      const strokeVal = ownStroke !== null ? ownStroke : curG ? curG.stroke : null;
 
       let isBackdropRect = false;
-      if (tagName === "rect" && svgArea > 0 && fillVal) {
+      if (tagName === "rect" && svgArea > 0 && fillVal && fillOpacity >= 0.5) {
         const rw = parseSvgDimension(extractAttr(tagStr, "width"), vw);
         const rh = parseSvgDimension(extractAttr(tagStr, "height"), vh);
         const fc = parseColor(fillVal);
-        if (fc && !fc.currentColor && fc.a >= 0.5 && rw * rh >= svgArea * 0.55) {
+        if (fc && !fc.currentColor && fc.a * fillOpacity >= 0.5 && rw * rh >= svgArea * 0.55) {
           const rectLuma = rgbLuma(fc.r, fc.g, fc.b);
           if (rectLuma > 0.85) {
             hasLightBackdrop = true;
@@ -948,8 +1006,8 @@
 
       const hasExplicitFill = fillVal !== null;
       const hasExplicitStroke = strokeVal !== null;
-      if (hasExplicitFill) recordColor(fillVal);
-      if (hasExplicitStroke) recordColor(strokeVal);
+      if (hasExplicitFill && fillOpacity > 0.05) recordColor(fillVal);
+      if (hasExplicitStroke && strokeOpacity > 0.05) recordColor(strokeVal);
 
       // SVG shapes without fill/stroke inherit root or default to black (#000).
       if (
@@ -957,6 +1015,7 @@
         !hasExplicitStroke &&
         !rootHasFill &&
         !rootStrokeRaw &&
+        fillOpacity > 0.05 &&
         tagName !== "line"
       ) {
         darkCount++;
@@ -984,7 +1043,7 @@
     if (distinctHues >= 2 || (chromaticCount > 0 && chromaticCount >= totalColors * 0.5)) {
       return { action: "none", reason: "svg-multicolor" };
     }
-    if (lightCount > 0 && (darkCount === 0 || lightCount > darkCount)) {
+    if (lightCount > 0 && (darkCount === 0 || lightCount >= darkCount)) {
       return { action: "none", reason: "svg-light" };
     }
     if (darkCount > 0 && chromaticCount === 0) {
@@ -1282,7 +1341,8 @@
     const bgPromise = analyzeCrossOrigin(src, hints);
     if (bgPromise) {
       bgPromise.then((res) => {
-        if (res && el.isConnected) applyMediaAction(el, res);
+        const latestSrc = el.currentSrc || el.src || "";
+        if (res && el.isConnected && latestSrc === src) applyMediaAction(el, res);
       });
     }
     return null;
@@ -1314,8 +1374,10 @@
   }
 
   function getEffectiveBgLuma(el) {
-    let cur = el.parentElement;
-    while (cur && cur.nodeType === 1) {
+    let cur = el;
+    let steps = 0;
+    while (cur && cur.nodeType === 1 && steps < 20) {
+      steps++;
       try {
         const bg = getComputedStyle(cur).backgroundColor;
         const c = parseColor(bg);
@@ -1374,6 +1436,24 @@
     return null;
   }
 
+  function readShapeOpacity(node, prop, stopAt) {
+    let cur = node;
+    while (cur && cur !== stopAt) {
+      const inline = cur.style && cur.style[prop];
+      if (inline !== undefined && inline !== "") {
+        const n = parseFloat(inline);
+        if (Number.isFinite(n)) return n;
+      }
+      const attr = cur.getAttribute && cur.getAttribute(prop);
+      if (attr !== null && attr !== "") {
+        const n = parseFloat(attr);
+        if (Number.isFinite(n)) return n;
+      }
+      cur = cur.parentElement;
+    }
+    return 1;
+  }
+
   function processInlineSvg(svgEl, options) {
     if (svgEl.id === "superlevels-darkmode-svg") return null;
     if (svgEl.closest && svgEl.closest("#superlevels-darkmode-svg, defs")) return null;
@@ -1381,8 +1461,8 @@
     clearSvgAttrs(svgEl);
 
     const vb = getSvgViewBoxArea(svgEl);
-    const rootFillRaw = readShapePaint(svgEl, "fill");
-    const rootStrokeRaw = readShapePaint(svgEl, "stroke");
+    const rootFillRaw = readShapePaint(svgEl, "fill", svgEl.parentElement);
+    const rootStrokeRaw = readShapePaint(svgEl, "stroke", svgEl.parentElement);
     const rootFill = rootFillRaw ? parseColor(rootFillRaw) : null;
     const rootStroke = rootStrokeRaw ? parseColor(rootStrokeRaw) : null;
 
@@ -1418,15 +1498,50 @@
     if (rootFill) tally(rootFill);
     if (rootStroke) tally(rootStroke);
 
+    const hasGcs = typeof getComputedStyle === "function";
+
     for (let i = 0; i < shapes.length; i++) {
       const node = shapes[i];
       if (node.closest && node.closest(SVG_SKIP_PARENT_SELECTOR)) continue;
 
       const tag = node.tagName.toLowerCase();
-      const fillRaw = readShapePaint(node, "fill", svgEl);
-      const strokeRaw = readShapePaint(node, "stroke", svgEl);
-      const fill = fillRaw ? parseColor(fillRaw) : null;
-      const stroke = strokeRaw ? parseColor(strokeRaw) : null;
+      const ownOpacity = readShapeOpacity(node, "opacity", svgEl.parentElement);
+      if (ownOpacity <= 0.05) continue;
+
+      let cs = null;
+      if (hasGcs) {
+        try {
+          cs = getComputedStyle(node);
+        } catch (_) {
+          cs = null;
+        }
+      }
+      if (cs && (cs.display === "none" || cs.visibility === "hidden" || (cs.opacity !== "" && parseFloat(cs.opacity) <= 0.05))) {
+        continue;
+      }
+
+      let fillRaw = readShapePaint(node, "fill", svgEl);
+      let strokeRaw = readShapePaint(node, "stroke", svgEl);
+      const fillOpacityAttr = readShapeOpacity(node, "fill-opacity", svgEl.parentElement);
+      const strokeOpacityAttr = readShapeOpacity(node, "stroke-opacity", svgEl.parentElement);
+      const csFillOp = cs && cs.fillOpacity !== "" && cs.fillOpacity !== undefined ? parseFloat(cs.fillOpacity) : 1;
+      const csStrokeOp = cs && cs.strokeOpacity !== "" && cs.strokeOpacity !== undefined ? parseFloat(cs.strokeOpacity) : 1;
+      const effFillOp = ownOpacity * fillOpacityAttr * (Number.isFinite(csFillOp) ? csFillOp : 1);
+      const effStrokeOp = ownOpacity * strokeOpacityAttr * (Number.isFinite(csStrokeOp) ? csStrokeOp : 1);
+
+      // Read CSS-computed fill/stroke (e.g. Tailwind fill-white / fill-current / .icon path { fill: #fff })
+      // so CSS-styled light icons are never mistaken for implicit-black SVG paths!
+      if (!fillRaw && !strokeRaw && !rootFillRaw && !rootStrokeRaw && cs) {
+        if (cs.fill && cs.fill !== "none" && !cs.fill.startsWith("url(") && effFillOp > 0.05) {
+          fillRaw = cs.fill;
+        }
+        if (cs.stroke && cs.stroke !== "none" && !cs.stroke.startsWith("url(") && effStrokeOp > 0.05) {
+          strokeRaw = cs.stroke;
+        }
+      }
+
+      const fill = fillRaw && effFillOp > 0.05 ? parseColor(fillRaw) : null;
+      const stroke = strokeRaw && effStrokeOp > 0.05 ? parseColor(strokeRaw) : null;
 
       if (
         !backdropNode &&
@@ -1434,7 +1549,7 @@
         vb.area > 0 &&
         fill &&
         !fill.currentColor &&
-        fill.a >= 0.5 &&
+        fill.a * effFillOp >= 0.5 &&
         rgbLuma(fill.r, fill.g, fill.b) > 0.85
       ) {
         const rw = parseSvgDimension(node.getAttribute("width"), vb.w);
@@ -1462,9 +1577,10 @@
             rgbChroma(rootStroke.r, rootStroke.g, rootStroke.b) <= CHROMA_CHROMATIC
         );
       const implicitDark =
-        (!fillRaw && !strokeRaw && !rootFillRaw && !rootStrokeRaw && tag !== "line") ||
-        (!fillRaw && rootDarkFill && tag !== "line");
-      const inheritedDarkStroke = !strokeRaw && rootDarkStroke;
+        effFillOp > 0.05 &&
+        ((!fillRaw && !strokeRaw && !rootFillRaw && !rootStrokeRaw && tag !== "line") ||
+          (!fillRaw && rootDarkFill && tag !== "line"));
+      const inheritedDarkStroke = effStrokeOp > 0.05 && !strokeRaw && rootDarkStroke;
       if (fill) tally(fill);
       if (stroke) tally(stroke);
       if (implicitDark) darkCount++;
@@ -1511,7 +1627,7 @@
     if (usesCurrentColor && darkCount === 0) {
       return { action: "none", reason: "svg-current-color" };
     }
-    if (lightCount > 0 && (darkCount === 0 || lightCount > darkCount)) {
+    if (lightCount > 0 && (darkCount === 0 || lightCount >= darkCount)) {
       return { action: "none", reason: "svg-light" };
     }
     if (distinctHues >= 2) {

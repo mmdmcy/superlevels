@@ -696,3 +696,22 @@ test("processInlineSvg: lifts dark-navy wordmark (#0A2540) while preserving vibr
   assert.equal(pWord.getAttribute("data-sl-svg-fg"), "1");
   assert.equal(pAccent.getAttribute("data-sl-svg-fg"), null);
 });
+
+test("classifySvgMarkup handles <g> fill inheritance, self-closing <defs/>, transparent hit-boxes & 1:1 dark/light badges", () => {
+  assert.equal(
+    media.classifySvgMarkup('<svg viewBox="0 0 24 24"><g fill="#fff"><path d="M0 0h24"/></g></svg>').action,
+    "none"
+  );
+  assert.equal(
+    media.classifySvgMarkup('<svg viewBox="0 0 24 24"><defs/><path fill="#000" d="M0 0h24"/></svg>').action,
+    "invert-mono"
+  );
+  const hitBox = media.classifySvgMarkup(
+    '<svg viewBox="0 0 24 24"><rect width="24" height="24" fill="#fff" fill-opacity="0"/><path fill="#fff" d="M2 2h20"/></svg>'
+  );
+  assert.equal(hitBox.action, "none");
+  const badge = media.classifySvgMarkup(
+    '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#111"/><path d="M6 12l4 4 8-8" stroke="#fff"/></svg>'
+  );
+  assert.equal(badge.action, "none");
+});
