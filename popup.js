@@ -212,9 +212,27 @@ async function deleteCookie(cookie) {
   loadCookies();
 }
 
+const VALID_COOKIE_SAMESITE = new Set(["no_restriction", "lax", "strict", "unspecified"]);
+
+function showCookieError(item, message) {
+  let errEl = item.querySelector(".cookie-error");
+  if (!errEl) {
+    errEl = document.createElement("div");
+    errEl.className = "cookie-error";
+    errEl.setAttribute("role", "alert");
+    errEl.style.cssText = "color:#ff6b81;font-size:11px;margin-top:4px;";
+    const actions = item.querySelector(".cookie-actions");
+    if (actions) actions.before(errEl);
+    else item.appendChild(errEl);
+  }
+  errEl.textContent = message;
+}
+
 async function saveCookie(idx) {
   const original = allCookies[idx];
   const item = cookieListEl.querySelector(`.cookie-item[data-idx="${idx}"]`);
+  const existingErr = item.querySelector(".cookie-error");
+  if (existingErr) existingErr.remove();
 
   const nameEl = item.querySelector('[data-field="name"]');
   const valueEl = item.querySelector('[data-field="value"]');
@@ -222,28 +240,60 @@ async function saveCookie(idx) {
   const pathEl = item.querySelector('[data-field="path"]');
   const sameSiteEl = item.querySelector('[data-field="sameSite"]');
 
-  // Remove old cookie first
   const protocol = original.secure ? "https" : "http";
-  const oldUrl = `${protocol}://${original.domain.replace(/^\./, "")}${original.path}`;
-  await chrome.cookies.remove({ url: oldUrl, name: original.name });
+  const name = nameEl.value.trim();
+  const domain = (domainEl ? domainEl.value : original.domain).trim();
+  const path = (pathEl ? pathEl.value : original.path).trim();
+  const sameSite = (sameSiteEl ? sameSiteEl.value : original.sameSite || "unspecified").trim().toLowerCase();
 
-  const domain = domainEl ? domainEl.value : original.domain;
-  const path = pathEl ? pathEl.value : original.path;
+  if (!name) {
+    showCookieError(item, "Cookie name cannot be empty.");
+    return;
+  }
+  if (!domain.replace(/^\./, "")) {
+    showCookieError(item, "Cookie domain cannot be empty.");
+    return;
+  }
+  if (!path.startsWith("/")) {
+    showCookieError(item, "Cookie path must start with '/'.");
+    return;
+  }
+  if (!VALID_COOKIE_SAMESITE.has(sameSite)) {
+    showCookieError(item, "SameSite must be lax, strict, no_restriction, or unspecified.");
+    return;
+  }
+
   const newUrl = `${protocol}://${domain.replace(/^\./, "")}${path}`;
-
   const details = {
     url: newUrl,
-    name: nameEl.value,
+    name,
     value: valueEl.value,
-    path: path,
+    path,
     secure: original.secure,
     httpOnly: original.httpOnly,
-    sameSite: sameSiteEl ? sameSiteEl.value : original.sameSite || "unspecified",
+    sameSite,
   };
   if (!original.hostOnly) details.domain = domain;
   if (original.expirationDate) details.expirationDate = original.expirationDate;
 
-  await chrome.cookies.set(details);
+  let saved;
+  try {
+    saved = await chrome.cookies.set(details);
+  } catch (err) {
+    showCookieError(item, err?.message || "Failed to save cookie.");
+    return;
+  }
+  if (!saved) {
+    showCookieError(item, "Failed to save cookie.");
+    return;
+  }
+
+  const identityChanged =
+    name !== original.name || domain !== original.domain || path !== original.path;
+  if (identityChanged) {
+    const oldUrl = `${protocol}://${original.domain.replace(/^\./, "")}${original.path}`;
+    await chrome.cookies.remove({ url: oldUrl, name: original.name });
+  }
   loadCookies();
 }
 
@@ -362,12 +412,16 @@ async function loadRedirects() {
   const data = await chrome.runtime.sendMessage({ type: "getRedirects", tabId: tab.id });
   const chain = data.chain || [];
   const finalUrl = redactUrlForDisplay(data.finalUrl || tab.url);
-  const finalStatus = data.finalStatus || 200;
+  const finalStatus =
+    typeof data.finalStatus === "number" && Number.isFinite(data.finalStatus)
+      ? data.finalStatus
+      : null;
+  const finalStatusLabel = finalStatus === null ? "Unknown" : String(finalStatus);
 
   if (!chain.length) {
     // No redirects — just show the final URL
     redirectChainEl.innerHTML = renderStep(finalUrl, finalStatus, true, false);
-    lastRedirectText = `${finalUrl}\n${finalStatus}: Final destination`;
+    lastRedirectText = `${finalUrl}\n${finalStatusLabel}: Final destination`;
     return;
   }
 
@@ -380,16 +434,26 @@ async function loadRedirects() {
   });
   // Final destination
   html += renderStep(finalUrl, finalStatus, true, false);
-  text += `${finalUrl}\n${finalStatus}: Final destination`;
+  text += `${finalUrl}\n${finalStatusLabel}: Final destination`;
 
   redirectChainEl.innerHTML = html;
   lastRedirectText = text;
 }
 
 function renderStep(url, statusCode, isFinal, hasConnector) {
-  const iconClass = isFinal ? (statusCode >= 400 ? "error" : "final") : "redirect";
-  const codeClass = statusCode >= 500 ? "code-5xx" : statusCode >= 400 ? "code-4xx" : `code-${statusCode}`;
-  const label = isFinal ? "Final destination" : getRedirectLabel(statusCode);
+  const hasStatus = typeof statusCode === "number" && Number.isFinite(statusCode);
+  const iconClass = isFinal ? (hasStatus && statusCode >= 400 ? "error" : "final") : "redirect";
+  const codeClass = !hasStatus
+    ? "code-unknown"
+    : statusCode >= 500
+      ? "code-5xx"
+      : statusCode >= 400
+        ? "code-4xx"
+        : `code-${statusCode}`;
+  const label = isFinal
+    ? (hasStatus ? "Final destination" : "Pending / status unknown")
+    : getRedirectLabel(statusCode);
+  const codeText = hasStatus ? String(statusCode) : "—";
   const arrow = isFinal
     ? '<svg viewBox="0 0 24 24" fill="none" stroke="#6af38a" stroke-width="2.5" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>'
     : '<svg viewBox="0 0 24 24" fill="none" stroke="#6ab0f3" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>';
@@ -402,7 +466,7 @@ function renderStep(url, statusCode, isFinal, hasConnector) {
       </div>
       <div class="step-content">
         <div class="step-url">${esc(url)}</div>
-        <div class="step-status"><span class="code ${codeClass}">${statusCode}</span> ${esc(label)}</div>
+        <div class="step-status"><span class="code ${codeClass}">${esc(codeText)}</span> ${esc(label)}</div>
       </div>
     </div>
   `;
@@ -726,6 +790,8 @@ pageDimSlider.addEventListener("input", () => {
 });
 
 pageDimReset.addEventListener("click", () => {
+  clearTimeout(pageDimApplyTimer);
+  pageDimApplyTimer = null;
   pageDimSlider.value = "100";
   applyPageDim(100);
 });
