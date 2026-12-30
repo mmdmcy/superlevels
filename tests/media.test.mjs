@@ -715,3 +715,77 @@ test("classifySvgMarkup handles <g> fill inheritance, self-closing <defs/>, tran
   );
   assert.equal(badge.action, "none");
 });
+
+test("processInlineSvg avoids double-counting fill-opacity, preserves CSS fill none/url, and lifts inheritedDarkStroke in diagrams", () => {
+  const origGcs = globalThis.getComputedStyle;
+  function makeSvgEl(tag, attrs = {}, parent = null) {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1,
+      id: "",
+      tagName: tag,
+      style: {},
+      parentElement: parent,
+      closest: () => null,
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      setAttribute: (k, v) => map.set(k, String(v)),
+      removeAttribute: (k) => map.delete(k),
+      querySelectorAll: () => [],
+    };
+  }
+
+  try {
+    // 1. Opacity attribute + matching computed opacity must not be squared (0.2 * 0.2 = 0.04)
+    const opSvg = makeSvgEl("svg", { viewBox: "0 0 24 24" });
+    const opPath = makeSvgEl("path", { d: "M0 0h24", "fill-opacity": "0.2" }, opSvg);
+    opSvg.querySelectorAll = (sel) => (sel.includes("path") ? [opPath] : []);
+    globalThis.getComputedStyle = (el) => {
+      if (el === opPath) return { display: "inline", visibility: "visible", opacity: "1", fillOpacity: "0.2", strokeOpacity: "1", fill: "rgb(0, 0, 0)", stroke: "none" };
+      return { backgroundColor: "rgb(20, 21, 25)" };
+    };
+    const opRes = media.processMediaElement(opSvg, { assumeDark: true });
+    assert.equal(opRes.action, "invert-mono");
+    assert.equal(opPath.getAttribute("data-sl-svg-fg"), "1");
+
+    // 2. CSS-defined fill: none / url(#paint) must not be marked data-sl-svg-fg
+    const cssSvg = makeSvgEl("svg", { viewBox: "0 0 24 24" });
+    const nonePath = makeSvgEl("path", { d: "M0 0h24" }, cssSvg);
+    const gradPath = makeSvgEl("path", { d: "M0 0h24" }, cssSvg);
+    cssSvg.querySelectorAll = (sel) => (sel.includes("path") ? [nonePath, gradPath] : []);
+    globalThis.getComputedStyle = (el) => {
+      if (el === nonePath) return { display: "inline", visibility: "visible", opacity: "1", fillOpacity: "1", strokeOpacity: "1", fill: "none", stroke: "none" };
+      if (el === gradPath) return { display: "inline", visibility: "visible", opacity: "1", fillOpacity: "1", strokeOpacity: "1", fill: 'url("#paint")', stroke: "none" };
+      return { backgroundColor: "rgb(20, 21, 25)" };
+    };
+    media.processMediaElement(cssSvg, { assumeDark: true });
+    assert.equal(nonePath.getAttribute("data-sl-svg-fg"), null);
+    assert.equal(gradPath.getAttribute("data-sl-svg-fg"), null);
+
+    // 3. Diagram branch must lighten inheritedDarkStroke
+    const chartSvg = makeSvgEl("svg", { viewBox: "0 0 100 100", stroke: "black", fill: "none" });
+    const bgRect = makeSvgEl("rect", { width: "100", height: "100", fill: "#ffffff" }, chartSvg);
+    const linePath = makeSvgEl("path", { d: "M0 50 L100 50" }, chartSvg);
+    chartSvg.querySelectorAll = (sel) => (sel.includes("rect") ? [bgRect, linePath] : []);
+    globalThis.getComputedStyle = () => ({ display: "inline", visibility: "visible", opacity: "1", fillOpacity: "1", strokeOpacity: "1", fill: "none", stroke: "rgb(0, 0, 0)" });
+    const chartRes = media.processMediaElement(chartSvg, { assumeDark: true });
+    assert.equal(chartRes.action, "invert-diagram");
+    assert.equal(bgRect.getAttribute("data-sl-svg-bg"), "1");
+    assert.equal(linePath.getAttribute("data-sl-svg-stroke"), "1");
+  } finally {
+    globalThis.getComputedStyle = origGcs;
+  }
+});
+
+test("buildImageCacheKey separates avatar and QR hints from bare URLs", () => {
+  const url = "https://cdn.example.com/asset.png";
+  const plainKey = media.buildImageCacheKey(url, { alt: "architecture diagram", className: "doc-img" });
+  const qrKey = media.buildImageCacheKey(url, { alt: "Scan QR code", className: "doc-img" });
+  const avatarKey = media.buildImageCacheKey(url, { alt: "Jane Doe", className: "user-avatar" });
+  const circularKey = media.buildImageCacheKey(url, { alt: "Jane Doe", isAvatar: true });
+
+  assert.equal(plainKey, url);
+  assert.notEqual(qrKey, plainKey);
+  assert.notEqual(avatarKey, plainKey);
+  assert.notEqual(qrKey, avatarKey);
+  assert.equal(circularKey, avatarKey);
+});

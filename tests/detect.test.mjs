@@ -752,7 +752,7 @@ test("detectPageTheme short-circuits active SuperLevels built-in dark style", ()
   const doc = makeDoc({
     html,
     body,
-    builtinIds: { "sl-xdim": { disabled: false } },
+    builtinIds: { "sl-jsonformat": { disabled: false } },
   });
 
   const res = detectPageTheme(doc);
@@ -842,13 +842,47 @@ test("detectPageTheme handles dark CSS gradient backgrounds and percentage rgb()
   assert.equal(res.verdict, "dark");
 });
 
-test("detectPageTheme short-circuits real X-Dim style ID #x-dim-base-ext", () => {
-  const body = makeEl("body", { style: { backgroundColor: "#ffffff" } });
+test("detectPageTheme requires .x-dim-active class for X-Dim builtin dark short-circuit", () => {
+  const lightBody = makeEl("body", { style: { backgroundColor: "#ffffff" } });
+  const lightHtml = makeEl("html", { children: [lightBody] });
+  const inactiveDoc = makeDoc({
+    html: lightHtml,
+    body: lightBody,
+    builtinIds: { "x-dim-base-ext": { disabled: false } },
+  });
+  const inactiveRes = detectPageTheme(inactiveDoc, { osPrefersDark: false });
+  assert.equal(inactiveRes.verdict, "light");
+  assert.notEqual(inactiveRes.reason, "superlevels-builtin-dark");
+
+  const activeHtml = makeEl("html", {
+    classes: ["x-dim-active"],
+    children: [lightBody],
+  });
+  const activeDoc = makeDoc({
+    html: activeHtml,
+    body: lightBody,
+    builtinIds: { "x-dim-base-ext": { disabled: false } },
+  });
+  const activeRes = detectPageTheme(activeDoc, { osPrefersDark: false });
+  assert.equal(activeRes.verdict, "dark");
+  assert.equal(activeRes.reason, "superlevels-builtin-dark");
+});
+
+test("detectPageTheme samples visible direct text in div containers", () => {
+  const divText = makeEl("div", {
+    rect: makeRect(400, 24, 20, 20),
+    style: { color: "#000000", display: "block", visibility: "visible", opacity: "1" },
+  });
+  divText.childNodes = [{ nodeType: 3, nodeValue: "Unreadable dark body copy" }];
+  const body = makeEl("body", {
+    style: { backgroundColor: "#111111" },
+    children: [divText],
+  });
   const html = makeEl("html", { children: [body] });
-  const doc = makeDoc({ html, body, builtinIds: { "x-dim-base-ext": { disabled: false } } });
+  const doc = makeDoc({ html, body, styleSheets: [{}] });
   const res = detectPageTheme(doc, { osPrefersDark: false });
-  assert.equal(res.verdict, "dark");
-  assert.equal(res.reason, "superlevels-builtin-dark");
+  assert.ok(res.signals.textWeight >= 20, `expected div textWeight >= 20, got ${res.signals.textWeight}`);
+  assert.ok(res.signals.darkTextShare >= 0.9, `expected darkTextShare >= 0.9, got ${res.signals.darkTextShare}`);
 });
 
 test("extractPrefersDarkFromCssText handles double parens, :where(:root), and not (prefers-color-scheme: light)", () => {

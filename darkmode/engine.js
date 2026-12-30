@@ -63,6 +63,7 @@
   const dirtyShadowRoots = new Set();
   let pendingDirtyOverflow = false;
   let pendingDirtyAttrChange = false;
+  let pendingShadowPrune = false;
 
   const NON_RETRYABLE_CORS_ERRORS = new Set(["blocked-url", "blocked-redirect", "too-large", "non-css"]);
 
@@ -114,14 +115,21 @@
         shadowObservers.delete(sr);
       }
     }
+    for (const sr of Array.from(dirtyShadowRoots)) {
+      if (!sr || !sr.host || !sr.host.isConnected) {
+        dirtyShadowRoots.delete(sr);
+      }
+    }
   }
 
   const MAX_CORS_CSS_ENTRIES = 48;
   const MAX_CORS_FAILED_ENTRIES = 128;
+  const MAX_CORS_EVICTED_ENTRIES = 256;
   const MAX_CORS_RETRIES = 2;
   const corsCssMap = new Map();
   const corsPending = new Set();
   const corsFailures = new Map(); // href -> failure count
+  const corsEvicted = new Set(); // hrefs skipped/evicted after hitting budget
 
   // ═══════════════════════════════════
   //  Privacy-safe FOUC curtain (document_start)
@@ -156,7 +164,7 @@
   //  Page Dim (Brightness 20–100%)
   // ═══════════════════════════════════
   function renderPageDim() {
-    const active = dimBrightness < 100 && !(darkEnabled && strategy === "force");
+    const active = isTopFrame && dimBrightness < 100 && !(darkEnabled && strategy === "force");
     document.documentElement.classList.toggle("superlevels-pagedim", active);
     let style = document.getElementById(PAGEDIM_STYLE_ID);
     if (active) {
@@ -166,7 +174,7 @@
         style.setAttribute("data-sl-internal", "1");
         (document.head || document.documentElement).appendChild(style);
       }
-      const b = (dimBrightness / 100).toFixed(3);
+      const b = (isTopFrame ? dimBrightness / 100 : 1).toFixed(3);
       style.textContent = `html.superlevels-pagedim { filter: brightness(${b}) !important; }`;
     } else if (style) {
       style.remove();
@@ -236,7 +244,7 @@
       style.setAttribute("data-sl-internal", "1");
       (document.head || document.documentElement).appendChild(style);
     }
-    const b = (dimBrightness / 100).toFixed(3);
+    const b = (isTopFrame ? dimBrightness / 100 : 1).toFixed(3);
     // Notice: do NOT put `picture` in the counter-filter selector (prevents double-inversion
     // on <picture><img>), reset nested media inside [style*="background-image"], and reset :fullscreen.
     style.textContent = `
@@ -278,6 +286,11 @@
   // ═══════════════════════════════════
   function discoverShadowRoots(root, out = [], depth = 0) {
     if (!root || depth > 6 || out.length >= 120) return out;
+    if (root.nodeType === 1 && root.shadowRoot) {
+      out.push(root.shadowRoot);
+      discoverShadowRoots(root.shadowRoot, out, depth + 1);
+      if (out.length >= 120) return out;
+    }
     let walker;
     try {
       walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
@@ -344,7 +357,8 @@
 
     let launched = 0;
     for (const href of hrefs) {
-      if (!href || corsCssMap.has(href) || corsPending.has(href)) continue;
+      if (!href || corsCssMap.has(href) || corsPending.has(href) || corsEvicted.has(href)) continue;
+      if (corsCssMap.size + corsPending.size >= MAX_CORS_CSS_ENTRIES) break;
       const failCount = corsFailures.get(href) || 0;
       if (failCount >= MAX_CORS_RETRIES) continue;
       if (launched >= 16) break;
@@ -367,7 +381,7 @@
               // Allow one retry ONLY on transient failures (e.g. MV3 service worker waking up / 5xx)
               if (nextFails < MAX_CORS_RETRIES) {
                 setTimeout(() => {
-                  if (darkEnabled && strategy === "auto" && !corsCssMap.has(href)) {
+                  if (darkEnabled && strategy === "auto" && !corsCssMap.has(href) && !corsEvicted.has(href)) {
                     requestCorsStylesheets([href]);
                   }
                 }, 1200);
@@ -375,9 +389,9 @@
               return;
             }
             corsFailures.delete(href);
-            if (corsCssMap.size >= MAX_CORS_CSS_ENTRIES) {
-              const oldest = corsCssMap.keys().next().value;
-              corsCssMap.delete(oldest);
+            if (!corsCssMap.has(href) && corsCssMap.size >= MAX_CORS_CSS_ENTRIES) {
+              if (corsEvicted.size < MAX_CORS_EVICTED_ENTRIES) corsEvicted.add(href);
+              return;
             }
             corsCssMap.set(href, resp.css);
             scheduleEvaluate(30);
@@ -566,7 +580,7 @@
       const probe = detect.detectPageTheme(document, { colorApi: color, prevVerdict: null });
       const s = probe.signals || {};
       const textReadable =
-        (s.textWeight || 0) < 20 ||
+        (s.textWeight || 0) === 0 ||
         ((s.darkTextShare ?? 0) < 0.25 && (s.lightTextShare ?? 0) >= 0.5);
       const viewportDarkEnough = (s.viewportLightShare ?? 0) < 0.3;
       const contentDarkEnough = s.contentLightShare == null || s.contentLightShare < 0.3;
@@ -910,7 +924,8 @@
         }
       }
       // Only re-process shadow roots that were newly discovered or observed mutating
-      if (dirtyShadows.length > 0) {
+      if (dirtyShadows.length > 0 || pendingShadowPrune) {
+        pendingShadowPrune = false;
         pruneDetachedShadowRoots();
         const uniq = new Set(dirtyShadows);
         for (const sr of uniq) processShadowRoot(sr);
@@ -990,8 +1005,10 @@
         scrollTimer = 0;
       }
       pendingDirtyRoots.clear();
+      dirtyShadowRoots.clear();
       pendingDirtyOverflow = false;
       pendingDirtyAttrChange = false;
+      pendingShadowPrune = false;
       return;
     }
 
@@ -1031,6 +1048,14 @@
                 node.addEventListener("load", () => scheduleEvaluate(40), { once: true });
               }
             }
+          }
+          if (
+            m.type === "childList" &&
+            m.target?.nodeType === 1 &&
+            m.target.tagName === "STYLE" &&
+            !m.target.id?.startsWith("superlevels-")
+          ) {
+            relevant = true;
           }
           if (
             m.type === "characterData" &&
@@ -1107,6 +1132,7 @@
         if (isApplying) return;
         let hasStyleTag = false;
         let hasContent = false;
+        let hasShadowRemoval = false;
         for (const m of mutations) {
           if (m.type === "attributes") {
             const el = m.target;
@@ -1116,6 +1142,26 @@
             hasContent = true;
             queueDirtyRoot(el, true);
           } else {
+            if (
+              m.type === "childList" &&
+              m.target?.nodeType === 1 &&
+              m.target.tagName === "STYLE" &&
+              !m.target.id?.startsWith("superlevels-")
+            ) {
+              hasStyleTag = true;
+            }
+            if (
+              m.removedNodes &&
+              m.removedNodes.length > 0 &&
+              (processedShadowRoots.size > 0 || shadowObservers.size > 0)
+            ) {
+              for (const node of m.removedNodes) {
+                if (node && node.nodeType === 1 && !(node.id && node.id.startsWith("superlevels-"))) {
+                  hasShadowRemoval = true;
+                  break;
+                }
+              }
+            }
             for (const node of m.addedNodes) {
               if (node.nodeType !== 1) continue;
               if (node.id && node.id.startsWith("superlevels-")) continue;
@@ -1131,8 +1177,9 @@
             }
           }
         }
+        if (hasShadowRemoval) pendingShadowPrune = true;
         if (hasStyleTag) scheduleEvaluate(60);
-        else if (hasContent) scheduleMutationPass();
+        else if (hasContent || hasShadowRemoval) scheduleMutationPass();
       });
       bodyObserver.observe(document.body, {
         childList: true,
@@ -1157,6 +1204,7 @@
 
   function applyPageDim(brightness) {
     dimBrightness = Math.max(20, Math.min(100, Number(brightness) || 100));
+    if (!isTopFrame) return;
     if (darkEnabled && strategy === "force") {
       applyForceFilter();
     } else {

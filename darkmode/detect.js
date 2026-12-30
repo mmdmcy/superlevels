@@ -1195,16 +1195,11 @@
 
   function hasBuiltinDarkStyle(doc) {
     if (!doc || typeof doc.getElementById !== "function") return false;
-    const ids = ["sl-xdim", "x-dim-base-ext", "sl-jsonformat"];
-    for (const id of ids) {
-      const el = doc.getElementById(id);
-      if (el && !el.disabled) return true;
-    }
     if (doc.documentElement?.classList?.contains("x-dim-active")) return true;
+    const jsonFormatEl = doc.getElementById("sl-jsonformat");
+    if (jsonFormatEl && !jsonFormatEl.disabled) return true;
     if (typeof doc.querySelector === "function") {
-      const styleEl = doc.querySelector(
-        'style[id^="sl-xdim"], style[id^="x-dim-"], style[id^="sl-jsonformat"]'
-      );
+      const styleEl = doc.querySelector('style[id^="sl-jsonformat"]');
       if (styleEl && !styleEl.disabled) return true;
     }
     return false;
@@ -1457,7 +1452,7 @@
       return { lightTextShare: null, darkTextShare: null, textWeight: 0 };
     }
     const nodes = scope.querySelectorAll(
-      "p, h1, h2, h3, li, a, span, td, pre, code, blockquote"
+      "p, h1, h2, h3, h4, h5, h6, li, a, span, td, th, div, label, dt, dd, figcaption, caption, pre, code, blockquote"
     );
     let totalWeight = 0;
     let lightWeight = 0;

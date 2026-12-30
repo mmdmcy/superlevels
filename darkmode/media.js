@@ -26,6 +26,7 @@
 
   const QR_HINT_RE =
     /(?:^|[\W_])(qr|qrcode|qr[-_]?code|barcode|2fa|totp|otp|authenticator)(?:[\W_]|$)/i;
+  const AVATAR_HINT_RE = /\b(avatar|gravatar|identicon|user-?avatar|profile-?pic)\b/i;
 
   const NAMED_COLORS = {
     black: [0, 0, 0, 1],
@@ -1115,22 +1116,32 @@
     return qrCtx;
   }
 
-  function cacheGet(url) {
-    if (!url || !urlCache.has(url)) return undefined;
-    const val = urlCache.get(url);
-    urlCache.delete(url);
-    urlCache.set(url, val);
+  function buildImageCacheKey(url, hints) {
+    if (!url) return "";
+    const h = hints || {};
+    const hintText = [h.alt, h.className, url].filter(Boolean).join(" ");
+    const qr = Boolean(hintText) && QR_HINT_RE.test(hintText);
+    const avatar = Boolean(h.isAvatar) || (Boolean(hintText) && AVATAR_HINT_RE.test(hintText));
+    if (!qr && !avatar) return url;
+    return `${url}\0qr=${qr ? 1 : 0}\0av=${avatar ? 1 : 0}`;
+  }
+
+  function cacheGet(key) {
+    if (!key || !urlCache.has(key)) return undefined;
+    const val = urlCache.get(key);
+    urlCache.delete(key);
+    urlCache.set(key, val);
     return val;
   }
 
-  function cacheSet(url, result) {
-    if (!url || !result) return;
-    if (urlCache.has(url)) urlCache.delete(url);
+  function cacheSet(key, result) {
+    if (!key || !result) return;
+    if (urlCache.has(key)) urlCache.delete(key);
     else if (urlCache.size >= URL_CACHE_MAX) {
       const oldest = urlCache.keys().next().value;
       urlCache.delete(oldest);
     }
-    urlCache.set(url, result);
+    urlCache.set(key, result);
   }
 
   function getOriginSafe(url) {
@@ -1187,7 +1198,7 @@
     return { data, sw, sh };
   }
 
-  function analyzeCrossOrigin(url, hints) {
+  function analyzeCrossOrigin(url, hints, cacheKey) {
     if (
       !url ||
       !/^https?:\/\//i.test(url) ||
@@ -1197,9 +1208,10 @@
     ) {
       return null;
     }
+    const key = cacheKey || buildImageCacheKey(url, hints);
     const origin = getOriginSafe(url);
     if (isOriginBlocked(origin)) return null;
-    if (inFlightBg.has(url)) return inFlightBg.get(url);
+    if (inFlightBg.has(key)) return inFlightBg.get(key);
 
     const pageOrigin = typeof location !== "undefined" ? location.origin : "";
     const promise = new Promise((resolve) => {
@@ -1207,7 +1219,7 @@
         chrome.runtime.sendMessage(
           { type: "darkmode_analyze_image", url, pageOrigin, hints },
           (res) => {
-            inFlightBg.delete(url);
+            inFlightBg.delete(key);
             if (chrome.runtime && chrome.runtime.lastError) {
               recordOriginFailure(origin);
               resolve(null);
@@ -1219,7 +1231,7 @@
                 reason: res.reason || "background",
                 features: res.features || null,
               };
-              cacheSet(url, out);
+              cacheSet(key, out);
               resolve(out);
             } else {
               recordOriginFailure(origin);
@@ -1228,13 +1240,13 @@
           }
         );
       } catch (_) {
-        inFlightBg.delete(url);
+        inFlightBg.delete(key);
         recordOriginFailure(origin);
         resolve(null);
       }
     });
 
-    inFlightBg.set(url, promise);
+    inFlightBg.set(key, promise);
     return promise;
   }
 
@@ -1255,12 +1267,6 @@
     }
 
     const src = el.currentSrc || el.src || "";
-    const cached = cacheGet(src);
-    if (cached) {
-      applyMediaAction(el, cached);
-      return cached;
-    }
-
     let isCircularAvatar = false;
     try {
       if (typeof getComputedStyle === "function" && el.naturalWidth <= 128 && el.naturalHeight <= 128) {
@@ -1280,9 +1286,16 @@
       isAvatar: isCircularAvatar,
     };
 
+    const cacheKey = buildImageCacheKey(src, hints);
+    const cached = cacheGet(cacheKey);
+    if (cached) {
+      applyMediaAction(el, cached);
+      return cached;
+    }
+
     if (/^data:image\/svg\+xml/i.test(src)) {
       const res = classifySvgMarkup(src);
-      cacheSet(src, res);
+      cacheSet(cacheKey, res);
       applyMediaAction(el, res);
       return res;
     }
@@ -1329,7 +1342,7 @@
               });
             }
           }
-          cacheSet(src, res);
+          cacheSet(cacheKey, res);
           applyMediaAction(el, res);
           return res;
         }
@@ -1338,7 +1351,7 @@
       }
     }
 
-    const bgPromise = analyzeCrossOrigin(src, hints);
+    const bgPromise = analyzeCrossOrigin(src, hints, cacheKey);
     if (bgPromise) {
       bgPromise.then((res) => {
         const latestSrc = el.currentSrc || el.src || "";
@@ -1524,10 +1537,13 @@
       let strokeRaw = readShapePaint(node, "stroke", svgEl);
       const fillOpacityAttr = readShapeOpacity(node, "fill-opacity", svgEl.parentElement);
       const strokeOpacityAttr = readShapeOpacity(node, "stroke-opacity", svgEl.parentElement);
-      const csFillOp = cs && cs.fillOpacity !== "" && cs.fillOpacity !== undefined ? parseFloat(cs.fillOpacity) : 1;
-      const csStrokeOp = cs && cs.strokeOpacity !== "" && cs.strokeOpacity !== undefined ? parseFloat(cs.strokeOpacity) : 1;
-      const effFillOp = ownOpacity * fillOpacityAttr * (Number.isFinite(csFillOp) ? csFillOp : 1);
-      const effStrokeOp = ownOpacity * strokeOpacityAttr * (Number.isFinite(csStrokeOp) ? csStrokeOp : 1);
+      const csFillOp = cs && cs.fillOpacity !== "" && cs.fillOpacity !== undefined ? parseFloat(cs.fillOpacity) : NaN;
+      const csStrokeOp = cs && cs.strokeOpacity !== "" && cs.strokeOpacity !== undefined ? parseFloat(cs.strokeOpacity) : NaN;
+      const effFillOp = ownOpacity * (Number.isFinite(csFillOp) ? csFillOp : fillOpacityAttr);
+      const effStrokeOp = ownOpacity * (Number.isFinite(csStrokeOp) ? csStrokeOp : strokeOpacityAttr);
+      const cssNonSolidFill = Boolean(
+        cs && typeof cs.fill === "string" && (cs.fill === "none" || /^url\(/i.test(cs.fill))
+      );
 
       // Read CSS-computed fill/stroke (e.g. Tailwind fill-white / fill-current / .icon path { fill: #fff })
       // so CSS-styled light icons are never mistaken for implicit-black SVG paths!
@@ -1578,6 +1594,7 @@
         );
       const implicitDark =
         effFillOp > 0.05 &&
+        !cssNonSolidFill &&
         ((!fillRaw && !strokeRaw && !rootFillRaw && !rootStrokeRaw && tag !== "line") ||
           (!fillRaw && rootDarkFill && tag !== "line"));
       const inheritedDarkStroke = effStrokeOp > 0.05 && !strokeRaw && rootDarkStroke;
@@ -1610,11 +1627,12 @@
           e.node.setAttribute("data-sl-svg-fg", "1");
         }
         const strokeNeutralDark =
-          e.stroke &&
-          !e.stroke.currentColor &&
-          e.stroke.a >= 0.05 &&
-          rgbChroma(e.stroke.r, e.stroke.g, e.stroke.b) <= CHROMA_CHROMATIC &&
-          rgbLuma(e.stroke.r, e.stroke.g, e.stroke.b) < 0.4;
+          (e.stroke &&
+            !e.stroke.currentColor &&
+            e.stroke.a >= 0.05 &&
+            rgbChroma(e.stroke.r, e.stroke.g, e.stroke.b) <= CHROMA_CHROMATIC &&
+            rgbLuma(e.stroke.r, e.stroke.g, e.stroke.b) < 0.4) ||
+          e.inheritedDarkStroke;
         if (strokeNeutralDark) {
           e.node.setAttribute("data-sl-svg-stroke", "1");
         }
@@ -1687,7 +1705,12 @@
   function processBackgroundImageElement(el) {
     const url = extractBgImageUrl(el);
     if (!url) return null;
-    const cached = cacheGet(url);
+    const hints = {
+      className: typeof el.className === "string" ? el.className : "",
+      src: url,
+    };
+    const cacheKey = buildImageCacheKey(url, hints);
+    const cached = cacheGet(cacheKey);
     if (cached) {
       if (cached.action === "dim-bright" || cached.action === "qr-preserve") {
         applyMediaAction(el, cached);
@@ -1702,16 +1725,13 @@
     }
     if (/^data:image\/svg\+xml/i.test(url)) {
       const res = classifySvgMarkup(url);
-      cacheSet(url, res);
+      cacheSet(cacheKey, res);
       if (el.childElementCount === 0 && !(el.textContent && el.textContent.trim())) {
         applyMediaAction(el, res);
       }
       return res;
     }
-    const bgPromise = analyzeCrossOrigin(url, {
-      className: typeof el.className === "string" ? el.className : "",
-      src: url,
-    });
+    const bgPromise = analyzeCrossOrigin(url, hints, cacheKey);
     if (bgPromise) {
       bgPromise.then((res) => {
         if (!res || !el.isConnected) return;
@@ -1774,6 +1794,7 @@
     SAMPLE_MAX,
     QR_SAMPLE,
     detectQrFinderPattern,
+    buildImageCacheKey,
     classifyPixels,
     classifySvgMarkup,
     isCanvasFarbled,

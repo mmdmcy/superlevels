@@ -786,8 +786,8 @@ test("adoptedStyleSheets rules emit !important so <style> overrides constructabl
 
   cssEngine.applyDynamicToRoot(doc, color);
   const dyn = styles.get(cssEngine.DYNAMIC_STYLE_ID);
-  assert.ok(dyn && dyn.textContent.includes("background-color: #141519 !important;"));
-  assert.ok(dyn && dyn.textContent.includes("color: #d3d6dc !important;") || dyn.textContent.includes("!important;"));
+  assert.ok(dyn && dyn.textContent.includes("background-color: #141519 !important;"), dyn?.textContent);
+  assert.ok(dyn && dyn.textContent.includes("color: #d2d5da !important;"), dyn?.textContent);
 });
 
 test("rewriteCssText rewrites color-scheme: light, color: initial, mask-image icons, and unreferenced glyph/fill tokens", () => {
