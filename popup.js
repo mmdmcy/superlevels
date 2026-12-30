@@ -99,32 +99,109 @@ chrome.storage.local.get(["last_tab"], (data) => {
 const cookieDomainEl = document.getElementById("cookieDomain");
 const cookieCountEl = document.getElementById("cookieCount");
 const cookieListEl = document.getElementById("cookieList");
+const cookieStatusEl = document.getElementById("cookieStatus");
+const btnAddEl = document.getElementById("btnAdd");
+const btnDeleteAllEl = document.getElementById("btnDeleteAll");
+const btnExportEl = document.getElementById("btnExport");
 
 let currentUrl = "";
 let currentDomain = "";
 let allCookies = [];
+let cookieLoadSeq = 0;
+
+function hasCookiesApi() {
+  return Boolean(
+    typeof chrome !== "undefined" &&
+    chrome.cookies &&
+    typeof chrome.cookies.getAll === "function"
+  );
+}
+
+function setCookieStatus(message = "") {
+  if (cookieStatusEl) cookieStatusEl.textContent = message;
+}
+
+function updateCookieToolbar() {
+  const hasSupportedPage = Boolean(currentUrl);
+  const hasCookies = allCookies.length > 0;
+  if (btnAddEl) btnAddEl.disabled = !hasSupportedPage || !hasCookiesApi();
+  if (btnDeleteAllEl) btnDeleteAllEl.disabled = !hasCookies || !hasCookiesApi();
+  if (btnExportEl) btnExportEl.disabled = !hasCookies;
+}
 
 async function loadCookies() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.url) {
+  const seq = ++cookieLoadSeq;
+  allCookies = [];
+  currentUrl = "";
+  currentDomain = "";
+  cookieCountEl.textContent = "0";
+  setCookieStatus("");
+  updateCookieToolbar();
+
+  let tab = null;
+  try {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch (err) {
+    if (seq !== cookieLoadSeq) return;
+    cookieDomainEl.textContent = "Unable to inspect active tab";
+    cookieListEl.innerHTML = '<div class="empty">Cannot read cookies from this page</div>';
+    setCookieStatus(err?.message || "Failed to query active tab.");
+    updateCookieToolbar();
+    return;
+  }
+  if (seq !== cookieLoadSeq) return;
+
+  if (!tab || !tab.url || !/^https?:/i.test(tab.url)) {
     cookieDomainEl.textContent = "No accessible page";
     cookieCountEl.textContent = "0";
     cookieListEl.innerHTML = '<div class="empty">Cannot read cookies from this page</div>';
+    updateCookieToolbar();
     return;
   }
-  currentUrl = tab.url;
+
+  let parsedUrl = null;
   try {
-    currentDomain = new URL(tab.url).hostname;
+    parsedUrl = new URL(tab.url);
   } catch {
-    currentDomain = "";
+    cookieDomainEl.textContent = "No accessible page";
+    cookieCountEl.textContent = "0";
+    cookieListEl.innerHTML = '<div class="empty">Cannot read cookies from this page</div>';
+    updateCookieToolbar();
+    return;
   }
+
+  if (!hasCookiesApi()) {
+    cookieDomainEl.textContent = parsedUrl.hostname || "Cookies unavailable";
+    cookieCountEl.textContent = "0";
+    cookieListEl.innerHTML = '<div class="empty">Cookie API is unavailable in this environment</div>';
+    updateCookieToolbar();
+    return;
+  }
+
+  currentUrl = tab.url;
+  currentDomain = parsedUrl.hostname;
   cookieDomainEl.textContent = currentDomain;
 
-  const cookies = await chrome.cookies.getAll({ url: tab.url });
-  cookies.sort((a, b) => a.name.localeCompare(b.name));
-  allCookies = cookies;
-  cookieCountEl.textContent = cookies.length;
-  renderCookies(cookies);
+  let cookies;
+  try {
+    cookies = await chrome.cookies.getAll({ url: tab.url });
+  } catch (err) {
+    if (seq !== cookieLoadSeq) return;
+    allCookies = [];
+    cookieCountEl.textContent = "0";
+    cookieListEl.innerHTML = '<div class="empty">Could not load cookies for this site</div>';
+    setCookieStatus(err?.message || "Failed to read cookies.");
+    updateCookieToolbar();
+    return;
+  }
+  if (seq !== cookieLoadSeq) return;
+
+  const list = Array.isArray(cookies) ? cookies.slice() : [];
+  list.sort((a, b) => a.name.localeCompare(b.name));
+  allCookies = list;
+  cookieCountEl.textContent = list.length;
+  renderCookies(list);
+  updateCookieToolbar();
 }
 
 function renderCookies(cookies) {
@@ -135,50 +212,53 @@ function renderCookies(cookies) {
   cookieListEl.innerHTML = cookies.map((c, i) => `
     <div class="cookie-item" data-idx="${i}">
       <div class="cookie-row">
-        <span class="cookie-chevron">&#9660;</span>
-        <span class="cookie-name">${esc(c.name)}</span>
-        <button class="cookie-del" data-delidx="${i}" title="Delete">&times;</button>
+        <button type="button" class="cookie-row-toggle" aria-expanded="false" aria-controls="cookie-details-${i}">
+          <span class="cookie-chevron" aria-hidden="true">&#9660;</span>
+          <span class="cookie-name">${esc(c.name)}</span>
+        </button>
+        <button type="button" class="cookie-del" data-delidx="${i}" aria-label="Delete cookie ${escA(c.name)}" title="Delete">&times;</button>
       </div>
-      <div class="cookie-details">
+      <div class="cookie-details" id="cookie-details-${i}">
         <div class="cookie-field">
-          <label>Name</label>
-          <input type="text" value="${escA(c.name)}" data-field="name" data-i="${i}">
+          <label for="cookie-name-${i}">Name</label>
+          <input id="cookie-name-${i}" type="text" value="${escA(c.name)}" data-field="name" data-i="${i}">
         </div>
         <div class="cookie-field">
-          <label>Value</label>
-          <textarea data-field="value" data-i="${i}">${esc(c.value)}</textarea>
+          <label for="cookie-value-${i}">Value</label>
+          <textarea id="cookie-value-${i}" data-field="value" data-i="${i}">${esc(c.value)}</textarea>
         </div>
-        <div class="advanced-toggle" data-adv="${i}">Show Advanced</div>
-        <div class="advanced-fields" data-advf="${i}">
+        <button type="button" class="advanced-toggle" data-adv="${i}" aria-expanded="false" aria-controls="advanced-fields-${i}">Show Advanced</button>
+        <div class="advanced-fields" id="advanced-fields-${i}" data-advf="${i}">
           <div class="cookie-field">
-            <label>Domain</label>
-            <input type="text" value="${escA(c.domain)}" data-field="domain" data-i="${i}">
+            <label for="cookie-domain-${i}">Domain</label>
+            <input id="cookie-domain-${i}" type="text" value="${escA(c.domain)}" data-field="domain" data-i="${i}">
           </div>
           <div class="cookie-field">
-            <label>Path</label>
-            <input type="text" value="${escA(c.path)}" data-field="path" data-i="${i}">
+            <label for="cookie-path-${i}">Path</label>
+            <input id="cookie-path-${i}" type="text" value="${escA(c.path)}" data-field="path" data-i="${i}">
           </div>
           <div class="cookie-field">
-            <label>SameSite</label>
-            <input type="text" value="${escA(c.sameSite || "unspecified")}" data-field="sameSite" data-i="${i}">
+            <label for="cookie-samesite-${i}">SameSite</label>
+            <input id="cookie-samesite-${i}" type="text" value="${escA(c.sameSite || "unspecified")}" data-field="sameSite" data-i="${i}">
           </div>
           <div class="cookie-field">
             <label>Secure: ${c.secure ? "Yes" : "No"} &nbsp;|&nbsp; HttpOnly: ${c.httpOnly ? "Yes" : "No"}</label>
           </div>
         </div>
         <div class="cookie-actions">
-          <button class="btn-save" data-saveidx="${i}">&#128190; Save</button>
-          <button class="btn-del2" data-delidx="${i}">&#128465; Delete</button>
+          <button type="button" class="btn-save" data-saveidx="${i}">&#128190; Save</button>
+          <button type="button" class="btn-del2" data-delidx="${i}">&#128465; Delete</button>
         </div>
       </div>
     </div>
   `).join("");
 
   // Expand / collapse
-  cookieListEl.querySelectorAll(".cookie-row").forEach((row) => {
-    row.addEventListener("click", (e) => {
-      if (e.target.closest(".cookie-del")) return;
-      row.closest(".cookie-item").classList.toggle("expanded");
+  cookieListEl.querySelectorAll(".cookie-row-toggle").forEach((toggle) => {
+    toggle.addEventListener("click", () => {
+      const item = toggle.closest(".cookie-item");
+      const expanded = item.classList.toggle("expanded");
+      toggle.setAttribute("aria-expanded", String(expanded));
     });
   });
 
@@ -186,8 +266,9 @@ function renderCookies(cookies) {
   cookieListEl.querySelectorAll(".advanced-toggle").forEach((t) => {
     t.addEventListener("click", () => {
       const fields = cookieListEl.querySelector(`.advanced-fields[data-advf="${t.dataset.adv}"]`);
-      fields.classList.toggle("show");
-      t.textContent = fields.classList.contains("show") ? "Hide Advanced" : "Show Advanced";
+      const shown = fields.classList.toggle("show");
+      t.setAttribute("aria-expanded", String(shown));
+      t.textContent = shown ? "Hide Advanced" : "Show Advanced";
     });
   });
 
@@ -195,21 +276,39 @@ function renderCookies(cookies) {
   cookieListEl.querySelectorAll("[data-delidx]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      deleteCookie(allCookies[parseInt(btn.dataset.delidx)]);
+      const target = allCookies[parseInt(btn.dataset.delidx, 10)];
+      if (target) deleteCookie(target);
     });
   });
 
   // Save buttons
   cookieListEl.querySelectorAll("[data-saveidx]").forEach((btn) => {
-    btn.addEventListener("click", () => saveCookie(parseInt(btn.dataset.saveidx)));
+    btn.addEventListener("click", () => saveCookie(parseInt(btn.dataset.saveidx, 10)));
   });
 }
 
+function cookieIdentity(cookie) {
+  const identity = {};
+  if (cookie?.storeId) identity.storeId = cookie.storeId;
+  if (cookie?.partitionKey) identity.partitionKey = cookie.partitionKey;
+  return identity;
+}
+
 async function deleteCookie(cookie) {
+  if (!cookie) return;
+  setCookieStatus("");
   const protocol = cookie.secure ? "https" : "http";
   const url = `${protocol}://${cookie.domain.replace(/^\./, "")}${cookie.path}`;
-  await chrome.cookies.remove({ url, name: cookie.name });
-  loadCookies();
+  try {
+    const removed = await chrome.cookies.remove({ url, name: cookie.name, ...cookieIdentity(cookie) });
+    if (!removed) {
+      setCookieStatus(`Could not delete cookie "${cookie.name}".`);
+      return;
+    }
+    await loadCookies();
+  } catch (err) {
+    setCookieStatus(err?.message || `Failed to delete cookie "${cookie.name}".`);
+  }
 }
 
 const VALID_COOKIE_SAMESITE = new Set(["no_restriction", "lax", "strict", "unspecified"]);
@@ -275,6 +374,8 @@ async function saveCookie(idx) {
   };
   if (!original.hostOnly) details.domain = domain;
   if (original.expirationDate) details.expirationDate = original.expirationDate;
+  if (original.storeId) details.storeId = original.storeId;
+  if (original.partitionKey) details.partitionKey = original.partitionKey;
 
   let saved;
   try {
@@ -298,20 +399,43 @@ async function saveCookie(idx) {
     savedPath !== original.path;
   if (identityChanged) {
     const oldUrl = `${protocol}://${original.domain.replace(/^\./, "")}${original.path}`;
-    await chrome.cookies.remove({ url: oldUrl, name: original.name });
+    const removeDetails = { url: oldUrl, name: original.name };
+    if (original.storeId) removeDetails.storeId = original.storeId;
+    if (original.partitionKey) removeDetails.partitionKey = original.partitionKey;
+    try {
+      await chrome.cookies.remove(removeDetails);
+    } catch (err) {
+      showCookieError(item, err?.message || "Saved new cookie, but failed to remove old one.");
+      return;
+    }
   }
   loadCookies();
 }
 
 // Delete All
 document.getElementById("btnDeleteAll").addEventListener("click", async () => {
-  if (!allCookies.length) return;
-  for (const c of allCookies) {
+  if (!allCookies.length || !hasCookiesApi()) return;
+  const targetDomain = currentDomain || "this site";
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    const ok = window.confirm(`Delete all ${allCookies.length} cookie${allCookies.length === 1 ? "" : "s"} for ${targetDomain}?`);
+    if (!ok) return;
+  }
+  const snapshot = allCookies.slice();
+  let failed = 0;
+  for (const c of snapshot) {
     const protocol = c.secure ? "https" : "http";
     const url = `${protocol}://${c.domain.replace(/^\./, "")}${c.path}`;
-    await chrome.cookies.remove({ url, name: c.name });
+    try {
+      const removed = await chrome.cookies.remove({ url, name: c.name, ...cookieIdentity(c) });
+      if (!removed) failed += 1;
+    } catch {
+      failed += 1;
+    }
   }
-  loadCookies();
+  await loadCookies();
+  if (failed > 0) {
+    setCookieStatus(`Deleted ${snapshot.length - failed} of ${snapshot.length} cookies (${failed} failed).`);
+  }
 });
 
 // Refresh
@@ -325,7 +449,7 @@ document.getElementById("btnExport").addEventListener("click", () => {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `cookies-${currentDomain}-${Date.now()}.json`;
+  a.download = `cookies-${currentDomain || "site"}-${Date.now()}.json`;
   a.click();
   URL.revokeObjectURL(url);
 });
@@ -341,28 +465,65 @@ function isHostOnlyDomain(host) {
 
 // Add Cookie Modal
 const addModal = document.getElementById("addModal");
-document.getElementById("btnAdd").addEventListener("click", () => {
+const modalErrorEl = document.getElementById("modalError");
+const newNameInput = document.getElementById("newName");
+
+function openAddModal() {
+  if (!currentUrl || !hasCookiesApi()) return;
   document.getElementById("newDomain").value = currentDomain
     ? (isHostOnlyDomain(currentDomain) ? currentDomain : "." + currentDomain)
     : "";
   document.getElementById("newPath").value = "/";
-  document.getElementById("newName").value = "";
+  newNameInput.value = "";
   document.getElementById("newValue").value = "";
-  addModal.classList.add("show");
-});
-document.getElementById("modalCancel").addEventListener("click", () => {
-  addModal.classList.remove("show");
+  if (modalErrorEl) modalErrorEl.textContent = "";
+  if (typeof addModal.showModal === "function") {
+    addModal.showModal();
+  } else {
+    addModal.setAttribute("open", "");
+  }
+  newNameInput.focus();
+}
+
+function closeAddModal() {
+  if (typeof addModal.close === "function") {
+    if (addModal.open) addModal.close();
+  } else {
+    addModal.removeAttribute("open");
+  }
+  btnAddEl?.focus();
+}
+
+btnAddEl.addEventListener("click", openAddModal);
+document.getElementById("modalCancel").addEventListener("click", closeAddModal);
+addModal.addEventListener("cancel", (e) => {
+  e.preventDefault();
+  closeAddModal();
 });
 addModal.addEventListener("click", (e) => {
-  if (e.target === addModal) addModal.classList.remove("show");
+  if (e.target === addModal) closeAddModal();
 });
 document.getElementById("modalSave").addEventListener("click", async () => {
-  const name = document.getElementById("newName").value.trim();
-  if (!name) return;
+  if (modalErrorEl) modalErrorEl.textContent = "";
+  const name = newNameInput.value.trim();
+  if (!name) {
+    if (modalErrorEl) modalErrorEl.textContent = "Cookie name is required.";
+    newNameInput.focus();
+    return;
+  }
   const rawDomain = document.getElementById("newDomain").value.trim();
   const cleanHost = rawDomain.replace(/^\./, "") || currentDomain;
-  if (!cleanHost) return;
+  if (!cleanHost) {
+    if (modalErrorEl) modalErrorEl.textContent = "Cookie domain is required.";
+    document.getElementById("newDomain").focus();
+    return;
+  }
   const path = document.getElementById("newPath").value.trim() || "/";
+  if (!path.startsWith("/")) {
+    if (modalErrorEl) modalErrorEl.textContent = "Cookie path must start with '/'.";
+    document.getElementById("newPath").focus();
+    return;
+  }
   let protocol = "https:";
   try {
     if (currentUrl) protocol = new URL(currentUrl).protocol;
@@ -379,11 +540,15 @@ document.getElementById("modalSave").addEventListener("click", async () => {
     details.domain = rawDomain;
   }
   try {
-    await chrome.cookies.set(details);
-    addModal.classList.remove("show");
-    loadCookies();
+    const saved = await chrome.cookies.set(details);
+    if (!saved) {
+      if (modalErrorEl) modalErrorEl.textContent = "Browser rejected the cookie.";
+      return;
+    }
+    closeAddModal();
+    await loadCookies();
   } catch (err) {
-    cookieDomainEl.textContent = err?.message || "Could not save cookie.";
+    if (modalErrorEl) modalErrorEl.textContent = err?.message || "Could not save cookie.";
   }
 });
 
@@ -391,7 +556,9 @@ document.getElementById("modalSave").addEventListener("click", async () => {
 //  Redirect Tracer
 // ═══════════════════════════════════
 const redirectChainEl = document.getElementById("redirectChain");
+const btnRedirectCopy = document.getElementById("btnRedirectCopy");
 let lastRedirectText = "";
+let redirectLoadSeq = 0;
 
 function redactUrlForDisplay(rawUrl) {
   try {
@@ -409,17 +576,40 @@ function redactUrlForDisplay(rawUrl) {
 }
 
 async function loadRedirects() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab) {
-    redirectChainEl.innerHTML = '<div class="redirect-empty"><div class="big-icon">🔀</div><p>No active tab</p></div>';
+  const seq = typeof redirectLoadSeq === "number" ? ++redirectLoadSeq : 0;
+  lastRedirectText = "";
+  const copyBtn = typeof btnRedirectCopy !== "undefined" ? btnRedirectCopy : null;
+  if (copyBtn) copyBtn.disabled = true;
+
+  let tab = null;
+  try {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch (err) {
+    if (typeof redirectLoadSeq === "number" && seq !== redirectLoadSeq) return;
+    redirectChainEl.innerHTML = `<div class="redirect-empty"><div class="big-icon">🔀</div><p>${esc(err?.message || "Cannot inspect active tab")}</p></div>`;
+    return;
+  }
+  if (typeof redirectLoadSeq === "number" && seq !== redirectLoadSeq) return;
+
+  if (!tab || !tab.url || !/^https?:/i.test(tab.url)) {
+    redirectChainEl.innerHTML = '<div class="redirect-empty"><div class="big-icon">🔀</div><p>No accessible active tab</p></div>';
     return;
   }
 
-  const data = await chrome.runtime.sendMessage({ type: "getRedirects", tabId: tab.id });
-  const chain = data.chain || [];
-  const finalUrl = redactUrlForDisplay(data.finalUrl || tab.url);
+  let data;
+  try {
+    data = await chrome.runtime.sendMessage({ type: "getRedirects", tabId: tab.id });
+  } catch (err) {
+    if (typeof redirectLoadSeq === "number" && seq !== redirectLoadSeq) return;
+    redirectChainEl.innerHTML = `<div class="redirect-empty"><div class="big-icon">🔀</div><p>${esc(err?.message || "Could not load redirects")}</p></div>`;
+    return;
+  }
+  if (typeof redirectLoadSeq === "number" && seq !== redirectLoadSeq) return;
+
+  const chain = data?.chain || [];
+  const finalUrl = redactUrlForDisplay(data?.finalUrl || tab.url);
   const finalStatus =
-    typeof data.finalStatus === "number" && Number.isFinite(data.finalStatus)
+    typeof data?.finalStatus === "number" && Number.isFinite(data.finalStatus)
       ? data.finalStatus
       : null;
   const finalStatusLabel = finalStatus === null ? "Unknown" : String(finalStatus);
@@ -428,12 +618,13 @@ async function loadRedirects() {
     // No redirects — just show the final URL
     redirectChainEl.innerHTML = renderStep(finalUrl, finalStatus, true, false);
     lastRedirectText = `${finalUrl}\n${finalStatusLabel}: Final destination`;
+    if (copyBtn) copyBtn.disabled = false;
     return;
   }
 
   let html = "";
   let text = "";
-  chain.forEach((hop, i) => {
+  chain.forEach((hop) => {
     const label = getRedirectLabel(hop.statusCode);
     html += renderStep(hop.url, hop.statusCode, false, true);
     text += `${hop.url}\n${hop.statusCode}: ${label} to ${hop.redirectUrl}\n\n`;
@@ -444,11 +635,16 @@ async function loadRedirects() {
 
   redirectChainEl.innerHTML = html;
   lastRedirectText = text;
+  if (copyBtn) copyBtn.disabled = false;
 }
 
 function renderStep(url, statusCode, isFinal, hasConnector) {
   const hasStatus = typeof statusCode === "number" && Number.isFinite(statusCode);
-  const iconClass = isFinal ? (hasStatus && statusCode >= 400 ? "error" : "final") : "redirect";
+  const isErrorFinal = isFinal && hasStatus && statusCode >= 400;
+  const isPendingFinal = isFinal && !hasStatus;
+  const iconClass = isFinal
+    ? (isErrorFinal ? "error" : isPendingFinal ? "pending" : "final")
+    : "redirect";
   const codeClass = !hasStatus
     ? "code-unknown"
     : statusCode >= 500
@@ -460,9 +656,16 @@ function renderStep(url, statusCode, isFinal, hasConnector) {
     ? (hasStatus ? "Final destination" : "Pending / status unknown")
     : getRedirectLabel(statusCode);
   const codeText = hasStatus ? String(statusCode) : "—";
-  const arrow = isFinal
-    ? '<svg viewBox="0 0 24 24" fill="none" stroke="#6af38a" stroke-width="2.5" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>'
-    : '<svg viewBox="0 0 24 24" fill="none" stroke="#6ab0f3" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>';
+  let arrow;
+  if (!isFinal) {
+    arrow = '<svg viewBox="0 0 24 24" fill="none" stroke="#8bc6ff" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>';
+  } else if (isErrorFinal) {
+    arrow = '<svg viewBox="0 0 24 24" fill="none" stroke="#ff9090" stroke-width="2.5" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>';
+  } else if (isPendingFinal) {
+    arrow = '<svg viewBox="0 0 24 24" fill="none" stroke="#ebd26a" stroke-width="2.5" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="7" x2="12" y2="13"/><line x1="12" y1="16.5" x2="12.01" y2="16.5"/></svg>';
+  } else {
+    arrow = '<svg viewBox="0 0 24 24" fill="none" stroke="#7ff59d" stroke-width="2.5" stroke-linecap="round"><polyline points="20 6 9 17 4 12"/></svg>';
+  }
 
   return `
     <div class="redirect-step">
@@ -517,15 +720,25 @@ let darkHost = "";
 let darkScope = "site"; // "site" or "global"
 let darkStrategy = "auto"; // "auto" adapts per page, "force" always inverts
 
+function setDarkControlsDisabled(disabled) {
+  darkToggle.disabled = disabled;
+  scopeSite.disabled = disabled;
+  scopeGlobal.disabled = disabled;
+  strategySmart.disabled = disabled;
+  strategyForce.disabled = disabled;
+}
+
 async function loadDarkMode() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.url || !/^https?:/i.test(tab.url)) {
     darkHost = "";
     darkHostEl.textContent = "This page cannot be modified";
     darkDetect.textContent = "Open a normal website to configure Dark Mode.";
+    setDarkControlsDisabled(true);
     return;
   }
 
+  setDarkControlsDisabled(false);
   try { darkHost = new URL(tab.url).hostname; } catch { darkHost = ""; }
   darkHostEl.textContent = darkHost ? `Current site: ${darkHost}` : "";
 
@@ -647,11 +860,15 @@ async function applyDark() {
   // Send to active tab's content script
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
-    await sendToContentScript(tab.id, {
+    const applied = await sendToContentScript(tab.id, {
       type: "darkmode_toggle",
       enabled,
       mode: darkStrategy,
     });
+    if (!applied) {
+      darkDetect.textContent = "Preference saved, but could not apply to this tab. Reload the page to apply.";
+      return;
+    }
   }
   queryDarkDetection();
 }
@@ -670,11 +887,15 @@ async function applyDarkStrategy() {
   }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
-    await sendToContentScript(tab.id, {
+    const applied = await sendToContentScript(tab.id, {
       type: "darkmode_toggle",
       enabled: darkToggle.checked,
       mode: darkStrategy,
     });
+    if (!applied) {
+      darkDetect.textContent = "Preference saved, but could not apply to this tab. Reload the page to apply.";
+      return;
+    }
   }
   queryDarkDetection();
 }
@@ -829,7 +1050,7 @@ async function loadXDim() {
   const data = await chrome.storage.local.get(["xdim_enabled", "xdim_theme", "xdim_customHue"]);
   const enabled = data.xdim_enabled || false;
   xdimTheme = data.xdim_theme || "dim";
-  xdimCustomHue = data.xdim_customHue || 210;
+  xdimCustomHue = data.xdim_customHue ?? 210;
 
   xdimToggle.checked = enabled;
   xdimHueSlider.value = xdimCustomHue;
@@ -847,7 +1068,9 @@ function updateXDimStatus(on) {
 
 function updateXDimThemeDots() {
   xdimDots.forEach((dot) => {
-    dot.classList.toggle("active", dot.dataset.theme === xdimTheme);
+    const active = dot.dataset.theme === xdimTheme;
+    dot.classList.toggle("active", active);
+    dot.setAttribute("aria-checked", String(active));
   });
   xdimCustomHueSection.classList.toggle("show", xdimTheme === "custom");
 }
@@ -906,52 +1129,80 @@ const livecssHostEl = document.getElementById("livecssHost");
 const livecssEditor = document.getElementById("livecssEditor");
 const livecssSave = document.getElementById("livecssSave");
 const livecssClear = document.getElementById("livecssClear");
+const livecssStatus = document.getElementById("livecssStatus");
 
 let livecssHost = "";
+const livecssDrafts = new Map();
+
+function setLiveCssStatus(text = "") {
+  if (livecssStatus) livecssStatus.textContent = text;
+}
 
 async function loadLiveCSS() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab || !tab.url) return;
+  let tab = null;
+  try {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch {
+    tab = null;
+  }
+  if (!tab || !tab.url) {
+    livecssHost = "";
+    livecssHostEl.textContent = "No accessible page";
+    livecssEditor.value = "";
+    setLiveCssStatus("");
+    return;
+  }
 
   try { livecssHost = new URL(tab.url).hostname; } catch { livecssHost = ""; }
   livecssHostEl.textContent = livecssHost ? `Editing CSS for: ${livecssHost}` : "No accessible page";
 
+  if (livecssDrafts.has(livecssHost)) {
+    livecssEditor.value = livecssDrafts.get(livecssHost);
+    setLiveCssStatus("Unsaved draft");
+    return;
+  }
+
   const key = "livecss_" + livecssHost;
   const data = await chrome.storage.local.get([key]);
   livecssEditor.value = data[key] || "";
+  setLiveCssStatus(livecssEditor.value ? "Saved" : "");
 }
 
-// Live preview as user types
+// Live preview as user types (keep dirty draft across tab/panel switches)
 livecssEditor.addEventListener("input", async () => {
+  if (livecssHost) livecssDrafts.set(livecssHost, livecssEditor.value);
+  setLiveCssStatus("Unsaved draft");
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
-    chrome.tabs.sendMessage(tab.id, { type: "livecss_update", css: livecssEditor.value }).catch(() => {});
-  }
-});
-
-// Allow Tab key to insert spaces in textarea
-livecssEditor.addEventListener("keydown", (e) => {
-  if (e.key === "Tab") {
-    e.preventDefault();
-    const start = livecssEditor.selectionStart;
-    const end = livecssEditor.selectionEnd;
-    livecssEditor.value = livecssEditor.value.substring(0, start) + "  " + livecssEditor.value.substring(end);
-    livecssEditor.selectionStart = livecssEditor.selectionEnd = start + 2;
-    livecssEditor.dispatchEvent(new Event("input"));
+    chrome.tabs.sendMessage(tab.id, { type: "livecss_update", css: livecssEditor.value }).catch(() => {
+      setLiveCssStatus("Unsaved draft (reload tab for live preview)");
+    });
   }
 });
 
 livecssSave.addEventListener("click", async () => {
   const key = "livecss_" + livecssHost;
-  await chrome.storage.local.set({ [key]: livecssEditor.value });
-  livecssSave.textContent = "Saved!";
-  setTimeout(() => { livecssSave.textContent = "Save"; }, 1500);
+  try {
+    await chrome.storage.local.set({ [key]: livecssEditor.value });
+    livecssDrafts.delete(livecssHost);
+    setLiveCssStatus("Saved");
+    livecssSave.textContent = "Saved!";
+    setTimeout(() => { livecssSave.textContent = "Save"; }, 1500);
+  } catch (err) {
+    setLiveCssStatus(`Save failed: ${err?.message || "storage error"}`);
+  }
 });
 
 livecssClear.addEventListener("click", async () => {
   livecssEditor.value = "";
+  livecssDrafts.delete(livecssHost);
   const key = "livecss_" + livecssHost;
-  await chrome.storage.local.remove(key);
+  try {
+    await chrome.storage.local.remove(key);
+    setLiveCssStatus("Cleared");
+  } catch (err) {
+    setLiveCssStatus(`Clear failed: ${err?.message || "storage error"}`);
+  }
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab) {
     chrome.tabs.sendMessage(tab.id, { type: "livecss_update", css: "" }).catch(() => {});
@@ -1189,7 +1440,6 @@ jsToggle.addEventListener("change", async () => {
   }
 
   jsToggle.disabled = true;
-  let failed = false;
 
   try {
     for (const primaryPattern of jsPatternsForHost(jsHost)) {
@@ -1204,14 +1454,28 @@ jsToggle.addEventListener("change", async () => {
     // Reload the tab so the change takes effect.
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tab) await chrome.tabs.reload(tab.id);
+    jsToggle.disabled = false;
   } catch (err) {
-    failed = true;
-    jsToggle.checked = jsLastEnabled;
-    jsToggle.title = "This JavaScript setting could not be changed";
-    jsHostLabel.textContent = `${jsHost} (${formatExtensionError(err)})`;
-    updateJsUI(jsLastEnabled, "MANAGED");
-  } finally {
-    if (!failed) jsToggle.disabled = false;
+    const errMsg = formatExtensionError(err);
+    let actualEnabled = jsLastEnabled;
+    let managed = false;
+    try {
+      const details = await chrome.contentSettings.javascript.get({ primaryUrl: jsActiveTabUrl });
+      if (details) {
+        actualEnabled = details.setting !== "block";
+        managed = details.source === "policy";
+      }
+    } catch {}
+    jsLastEnabled = actualEnabled;
+    jsToggle.checked = actualEnabled;
+    jsToggle.disabled = managed;
+    jsToggle.title = managed
+      ? "This JavaScript setting is managed by your organization"
+      : "Failed to update JavaScript setting — click to retry";
+    jsHostLabel.textContent = managed
+      ? `${jsHost} (managed by organization)`
+      : `${jsHost} (error: ${errMsg})`;
+    updateJsUI(actualEnabled, managed ? "MANAGED" : "ERROR");
   }
 });
 
@@ -1343,12 +1607,26 @@ const pipStatus = document.getElementById("pipStatus");
 
 pipBtn.addEventListener("click", enterPiP);
 
+function setPiPActive(active) {
+  pipBtn.classList.toggle("active", Boolean(active));
+  pipBtn.setAttribute("aria-pressed", String(Boolean(active)));
+}
+
 async function enterPiP() {
   pipStatus.textContent = "";
   pipStatus.className = "pip-status";
 
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  let tab = null;
+  try {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch (err) {
+    setPiPActive(false);
+    pipStatus.textContent = err?.message || "No active tab";
+    pipStatus.className = "pip-status err";
+    return;
+  }
   if (!tab) {
+    setPiPActive(false);
     pipStatus.textContent = "No active tab";
     pipStatus.className = "pip-status err";
     return;
@@ -1357,21 +1635,24 @@ async function enterPiP() {
   try {
     const result = await chrome.runtime.sendMessage({ type: "pip", tabId: tab.id });
     if (!result) {
+      setPiPActive(false);
       pipStatus.textContent = "Could not access page";
       pipStatus.className = "pip-status err";
     } else if (result.error) {
+      setPiPActive(Boolean(result.active));
       pipStatus.textContent = result.error;
       pipStatus.className = "pip-status err";
     } else if (result.action === "entered") {
       pipStatus.textContent = "Video in Picture-in-Picture";
       pipStatus.className = "pip-status ok";
-      pipBtn.classList.add("active");
+      setPiPActive(true);
     } else if (result.action === "exited") {
       pipStatus.textContent = "Exited Picture-in-Picture";
       pipStatus.className = "pip-status ok";
-      pipBtn.classList.remove("active");
+      setPiPActive(false);
     }
   } catch (err) {
+    setPiPActive(false);
     pipStatus.textContent = err.message;
     pipStatus.className = "pip-status err";
   }

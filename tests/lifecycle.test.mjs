@@ -552,3 +552,196 @@ test("popup cookie save preserves original on invalid SameSite and rename failur
   assert.ok(cancelled.includes(99), "reset must cancel pending pageDimApplyTimer");
   assert.deepEqual(applied, [100]);
 });
+
+test("popup handles missing cookies API, stale refreshes, 0-degree hue, redirect glyphs, CSS drafts, JS partial failures, and PiP state", async () => {
+  const html = fs.readFileSync(path.join(rootDir, "popup.html"), "utf8");
+  const code = fs.readFileSync(path.join(rootDir, "popup.js"), "utf8");
+
+  // Document metadata, accessible modal, radio swatches, palette fixes
+  assert.match(html, /<html lang="en">/);
+  assert.match(html, /<meta name="viewport"/);
+  assert.match(html, /<title>SuperLevels<\/title>/);
+  assert.match(html, /<dialog class="modal" id="addModal"/);
+  assert.match(html, /role="radio"/);
+  assert.match(html, /#b4b8c9/);
+  assert.match(html, /#b52348/);
+  assert.match(html, /#ff90a4/);
+
+  // 1. Cookie loader handles missing API, inaccessible tab clearing, and stale overlapping responses
+  const cStart = code.indexOf("let currentUrl = \"\";");
+  const cEnd = code.indexOf("function renderCookies(cookies)");
+  const btnAddEl = { disabled: false };
+  const btnDeleteAllEl = { disabled: false };
+  const btnExportEl = { disabled: false };
+  const cookieCtx = {
+    URL,
+    Array,
+    chrome: { tabs: { query: async () => [{ url: "https://example.com/" }] } },
+    cookieDomainEl: { textContent: "" },
+    cookieCountEl: { textContent: "" },
+    cookieListEl: { innerHTML: "" },
+    cookieStatusEl: { textContent: "" },
+    btnAddEl,
+    btnDeleteAllEl,
+    btnExportEl,
+    renderCookies(list) { cookieCtx._rendered = list; },
+    _rendered: null,
+  };
+  vm.runInNewContext(code.slice(cStart, cEnd), cookieCtx);
+
+  // Missing chrome.cookies API does not throw and disables actions
+  await cookieCtx.loadCookies();
+  assert.equal(btnDeleteAllEl.disabled, true);
+  assert.equal(btnExportEl.disabled, true);
+  assert.match(cookieCtx.cookieListEl.innerHTML, /unavailable/i);
+
+  // Overlapping refreshes ignore stale response; inaccessible tab clears stale cookies
+  let resolveFirst;
+  const firstCookies = new Promise((r) => { resolveFirst = r; });
+  cookieCtx.chrome.cookies = {
+    getAll: async ({ url }) => url.includes("first") ? firstCookies : [{ name: "b", value: "2" }],
+  };
+  cookieCtx.chrome.tabs.query = async () => [{ url: "https://first.example/" }];
+  const p1 = cookieCtx.loadCookies();
+  cookieCtx.chrome.tabs.query = async () => [{ url: "https://second.example/" }];
+  await cookieCtx.loadCookies();
+  resolveFirst([{ name: "a", value: "1" }]);
+  await p1;
+  assert.equal(cookieCtx._rendered.length, 1);
+  assert.equal(cookieCtx._rendered[0].name, "b");
+  assert.equal(cookieCtx.cookieDomainEl.textContent, "second.example");
+  assert.equal(btnDeleteAllEl.disabled, false);
+  assert.equal(btnExportEl.disabled, false);
+
+  cookieCtx.chrome.tabs.query = async () => [{ url: "chrome://settings" }];
+  await cookieCtx.loadCookies();
+  assert.equal(cookieCtx.cookieCountEl.textContent, "0");
+  assert.equal(btnDeleteAllEl.disabled, true);
+  assert.equal(btnExportEl.disabled, true);
+  assert.equal(btnAddEl.disabled, true);
+
+  // 2. X Theme 0-degree hue restores as 0° (not 210°)
+  assert.match(code, /data\.xdim_customHue \?\? 210/);
+  assert.doesNotMatch(code, /data\.xdim_customHue \|\| 210/);
+
+  // 3. Redirects clear Copy state on inaccessible tab and use distinct error/pending icons
+  const rStart = code.indexOf("function redactUrlForDisplay");
+  const rEnd = code.indexOf('document.getElementById("btnRedirectRefresh")');
+  const copyBtn = { disabled: false };
+  const redirectEl = { innerHTML: "" };
+  const redirectCtx = {
+    URL,
+    String,
+    Number,
+    esc: (s) => String(s),
+    redirectChainEl: redirectEl,
+    btnRedirectCopy: copyBtn,
+    lastRedirectText: "stale",
+    redirectLoadSeq: 0,
+    chrome: {
+      tabs: { query: async () => [{ id: 1, url: "chrome://extensions" }] },
+      runtime: { sendMessage: async () => ({ chain: [], finalUrl: "https://example.com", finalStatus: 404 }) },
+    },
+  };
+  vm.runInNewContext(code.slice(rStart, rEnd), redirectCtx);
+  await redirectCtx.loadRedirects();
+  assert.equal(redirectCtx.lastRedirectText, "");
+  assert.equal(copyBtn.disabled, true);
+
+  redirectCtx.chrome.tabs.query = async () => [{ id: 1, url: "https://example.com/missing" }];
+  await redirectCtx.loadRedirects();
+  assert.match(redirectEl.innerHTML, /step-icon error/);
+  assert.doesNotMatch(redirectEl.innerHTML, /#7ff59d/);
+
+  redirectCtx.chrome.runtime.sendMessage = async () => ({ chain: [], finalUrl: "https://example.com/wait", finalStatus: null });
+  await redirectCtx.loadRedirects();
+  assert.match(redirectEl.innerHTML, /step-icon pending/);
+  assert.doesNotMatch(redirectEl.innerHTML, /#7ff59d/);
+
+  // 4. CSS editor does not intercept Tab and preserves dirty drafts across loadLiveCSS()
+  assert.doesNotMatch(code, /e\.key === "Tab"/);
+  const lStart = code.indexOf("function setLiveCssStatus");
+  const lEnd = code.indexOf("// Live preview as user types");
+  const cssDrafts = new Map([["example.com", "body { color: blue; }"]]);
+  const cssCtx = {
+    livecssHost: "",
+    livecssDrafts: cssDrafts,
+    URL,
+    livecssHostEl: { textContent: "" },
+    livecssEditor: { value: "" },
+    livecssStatus: { textContent: "" },
+    chrome: {
+      tabs: { query: async () => [{ url: "https://example.com/" }] },
+      storage: { local: { get: async () => ({ "livecss_example.com": "body { color: red; }" }) } },
+    },
+  };
+  vm.runInNewContext(code.slice(lStart, lEnd), cssCtx);
+  await cssCtx.loadLiveCSS();
+  assert.equal(cssCtx.livecssEditor.value, "body { color: blue; }");
+  assert.equal(cssCtx.livecssStatus.textContent, "Unsaved draft");
+
+  // 5. JS toggle re-reads actual setting on partial failure and stays retryable when not policy-managed
+  const jStart = code.indexOf('jsToggle.addEventListener("change"');
+  const jEnd = code.indexOf("// ═══════════════════════════════════\n//  Volume Booster");
+  let jsChangeHandler = null;
+  let setCount = 0;
+  const jsToggleEl = {
+    checked: false,
+    disabled: false,
+    title: "",
+    addEventListener(ev, fn) { if (ev === "change") jsChangeHandler = fn; },
+  };
+  const jsCtx = {
+    jsToggle: jsToggleEl,
+    jsHost: "example.com",
+    jsActiveTabUrl: "https://example.com/",
+    jsLastEnabled: true,
+    jsHostLabel: { textContent: "" },
+    hasJsContentSettingsApi: () => true,
+    jsPatternsForHost: (h) => [`https://${h}/*`, `http://${h}/*`],
+    formatExtensionError: (e) => e.message,
+    updateJsUI(enabled, label) { jsCtx._ui = { enabled, label }; },
+    loadJsToggle: async () => {},
+    chrome: {
+      contentSettings: {
+        javascript: {
+          set: async () => {
+            setCount += 1;
+            if (setCount === 2) throw new Error("http failed");
+          },
+          get: async () => ({ setting: "block", source: "regular" }),
+        },
+      },
+      tabs: { query: async () => [], reload: async () => {} },
+    },
+    _ui: null,
+  };
+  vm.runInNewContext(code.slice(jStart, jEnd), jsCtx);
+  await jsChangeHandler();
+  assert.equal(jsToggleEl.checked, false, "must reflect actual persisted state after partial failure");
+  assert.equal(jsToggleEl.disabled, false, "transient error must stay enabled for retry");
+  assert.equal(jsCtx._ui.label, "ERROR");
+
+  // 6. PiP resets .active and aria-pressed on failure
+  const pStart = code.indexOf("function setPiPActive");
+  const pEnd = code.indexOf("// ═══════════════════════════════════\n//  JSON Formatter");
+  const classes = new Set(["active"]);
+  const attrs = { "aria-pressed": "true" };
+  const pipCtx = {
+    pipBtn: {
+      classList: {
+        toggle: (cls, on) => on ? classes.add(cls) : classes.delete(cls),
+      },
+      setAttribute: (k, v) => { attrs[k] = v; },
+    },
+    pipStatus: { textContent: "", className: "" },
+    chrome: {
+      tabs: { query: async () => [{ id: 1 }] },
+      runtime: { sendMessage: async () => ({ error: "No video found" }) },
+    },
+  };
+  vm.runInNewContext(code.slice(pStart, pEnd), pipCtx);
+  await pipCtx.enterPiP();
+  assert.equal(classes.has("active"), false);
+  assert.equal(attrs["aria-pressed"], "false");
+});
