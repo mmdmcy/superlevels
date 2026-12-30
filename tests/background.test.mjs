@@ -280,3 +280,134 @@ test("BUILD_FILES includes all core extension files including offscreen.html and
     assert.ok(bg.BUILD_FILES.includes(required), `Missing ${required} in BUILD_FILES`);
   }
 });
+
+test("background message listeners ignore null and non-object messages safely", () => {
+  const listeners = [];
+  const origChrome = globalThis.chrome;
+  try {
+    globalThis.chrome = {
+      runtime: {
+        id: "ext-id",
+        getURL: (p) => `chrome-extension://ext-id/${p}`,
+        onMessage: { addListener: (fn) => listeners.push(fn) },
+      },
+      storage: { local: { remove: async () => {} } },
+    };
+    const modPath = require.resolve("../background.js");
+    delete require.cache[modPath];
+    require("../background.js");
+    assert.equal(listeners.length, 3);
+    for (const fn of listeners) {
+      assert.doesNotThrow(() => fn(null, { url: "chrome-extension://ext-id/popup.html" }, () => {}));
+      assert.doesNotThrow(() => fn(undefined, { url: "chrome-extension://ext-id/popup.html" }, () => {}));
+      assert.doesNotThrow(() => fn("bad", { url: "chrome-extension://ext-id/popup.html" }, () => {}));
+    }
+  } finally {
+    globalThis.chrome = origChrome;
+  }
+});
+
+test("setCapturedTabVolume invalidates pending start when reset arrives mid-flight", async () => {
+  const origChrome = globalThis.chrome;
+  const sent = [];
+  let releaseStreamId;
+  const streamIdPromise = new Promise((resolve) => {
+    releaseStreamId = resolve;
+  });
+
+  try {
+    globalThis.chrome = {
+      runtime: {
+        id: "ext-id",
+        getURL: (p) => `chrome-extension://ext-id/${p}`,
+        getContexts: async () => [{ documentUrl: "chrome-extension://ext-id/offscreen.html" }],
+        sendMessage: async (msg) => {
+          sent.push(msg);
+          if (msg.type === "volume_capture_query") return { supported: true, active: false };
+          if (msg.type === "volume_capture_stop") return { supported: true, active: false, percent: 100 };
+          return { supported: true, active: true, percent: msg.percent };
+        },
+        onMessage: { addListener: () => {} },
+      },
+      offscreen: { createDocument: async () => {} },
+      tabCapture: { getMediaStreamId: async () => streamIdPromise },
+      storage: { local: { remove: async () => {} } },
+    };
+
+    const modPath = require.resolve("../background.js");
+    delete require.cache[modPath];
+    const freshBg = require("../background.js");
+
+    const boostPromise = freshBg.setCapturedTabVolume(7, 300);
+    await new Promise((r) => setImmediate(r));
+    const resetRes = await freshBg.setCapturedTabVolume(7, 100);
+    assert.equal(resetRes.active, false);
+
+    releaseStreamId("stream-123");
+    const boostRes = await boostPromise;
+    assert.equal(boostRes.stale, true);
+    assert.equal(
+      sent.some((m) => m.type === "volume_capture_start"),
+      false,
+      "reset must prevent stale volume_capture_start"
+    );
+  } finally {
+    globalThis.chrome = origChrome;
+  }
+});
+
+test("handleDarkmodeAnalyzeImage caches avatar and QR hints under distinct keys", async () => {
+  const origFetch = globalThis.fetch;
+  const origBitmap = globalThis.createImageBitmap;
+  const origOffscreen = globalThis.OffscreenCanvas;
+  try {
+    require("../darkmode/media.js");
+    globalThis.fetch = async () => ({
+      type: "basic",
+      status: 200,
+      ok: true,
+      headers: new Headers({ "content-type": "image/png" }),
+      arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer,
+    });
+    globalThis.createImageBitmap = async () => ({ width: 64, height: 64, close() {} });
+    globalThis.OffscreenCanvas = class {
+      constructor(w, h) {
+        this.w = w;
+        this.h = h;
+      }
+      getContext() {
+        const data = new Uint8ClampedArray(this.w * this.h * 4);
+        for (let y = 0; y < this.h; y++) {
+          for (let x = 0; x < this.w; x++) {
+            const idx = (y * this.w + x) * 4;
+            const isInk = x >= this.w * 0.3 && x < this.w * 0.7 && y >= this.h * 0.25 && y < this.h * 0.75 && (x + y) % 3 === 0;
+            const v = isInk ? 0 : 255;
+            data[idx] = v;
+            data[idx + 1] = v;
+            data[idx + 2] = v;
+            data[idx + 3] = 255;
+          }
+        }
+        return {
+          clearRect() {},
+          drawImage() {},
+          getImageData: () => ({ data }),
+        };
+      }
+    };
+
+    const url = "https://cdn.example.com/shared-mono.png";
+    const sender = { url: "https://site.example.com/", tab: { incognito: false } };
+    const diag = await bg.handleDarkmodeAnalyzeImage({ url, hints: { alt: "diagram" } }, sender);
+    const avatar = await bg.handleDarkmodeAnalyzeImage({ url, hints: { isAvatar: true, alt: "Jane Doe" } }, sender);
+    const qr = await bg.handleDarkmodeAnalyzeImage({ url, hints: { alt: "QR code" } }, sender);
+
+    assert.equal(diag.action, "invert-diagram");
+    assert.equal(avatar.action, "none");
+    assert.equal(qr.action, "qr-preserve");
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.createImageBitmap = origBitmap;
+    globalThis.OffscreenCanvas = origOffscreen;
+  }
+});

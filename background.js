@@ -163,7 +163,7 @@ function isExtensionPageSender(sender) {
 // Respond to popup requests (restricted to extension pages, never web content scripts)
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (!isExtensionPageSender(sender)) return undefined;
+    if (!msg || typeof msg !== "object" || !isExtensionPageSender(sender)) return undefined;
     if (msg.type === "getRedirects") {
       const entry = redirectData[msg.tabId];
       sendResponse(
@@ -233,6 +233,7 @@ function cleanupDeprecatedPrivateData() {
 // ═══════════════════════════════════
 const OFFSCREEN_DOCUMENT = "offscreen.html";
 let creatingOffscreenDocument = null;
+const tabVolumeSeq = new Map();
 
 function hasChromiumTabCapture() {
   return Boolean(
@@ -281,8 +282,14 @@ async function setCapturedTabVolume(tabId, percent) {
     return { supported: false };
   }
 
+  const seq = (tabVolumeSeq.get(tabId) || 0) + 1;
+  tabVolumeSeq.set(tabId, seq);
+
   const normalizedPercent = Math.max(100, Math.min(500, Number(percent) || 100));
   const hasDocument = await findOffscreenDocument();
+  if (tabVolumeSeq.get(tabId) !== seq) {
+    return { supported: true, active: false, stale: true, percent: normalizedPercent };
+  }
 
   if (normalizedPercent === 100) {
     if (!hasDocument) {
@@ -295,12 +302,20 @@ async function setCapturedTabVolume(tabId, percent) {
     });
   }
 
-  if (!hasDocument) await ensureOffscreenDocument();
+  if (!hasDocument) {
+    await ensureOffscreenDocument();
+    if (tabVolumeSeq.get(tabId) !== seq) {
+      return { supported: true, active: false, stale: true, percent: normalizedPercent };
+    }
+  }
 
   const existing = await sendToOffscreen({
     type: "volume_capture_query",
     tabId,
   });
+  if (tabVolumeSeq.get(tabId) !== seq) {
+    return { supported: true, active: false, stale: true, percent: normalizedPercent };
+  }
   if (existing?.active) {
     return sendToOffscreen({
       type: "volume_capture_gain",
@@ -312,6 +327,9 @@ async function setCapturedTabVolume(tabId, percent) {
   const streamId = await chrome.tabCapture.getMediaStreamId({
     targetTabId: tabId,
   });
+  if (tabVolumeSeq.get(tabId) !== seq) {
+    return { supported: true, active: false, stale: true, percent: normalizedPercent };
+  }
   return sendToOffscreen({
     type: "volume_capture_start",
     tabId,
@@ -322,7 +340,9 @@ async function setCapturedTabVolume(tabId, percent) {
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (!isExtensionPageSender(sender) || msg.type !== "volume_capture_set") return undefined;
+    if (!msg || typeof msg !== "object" || !isExtensionPageSender(sender) || msg.type !== "volume_capture_set") {
+      return undefined;
+    }
 
     setCapturedTabVolume(msg.tabId, msg.percent)
       .then(sendResponse)
@@ -607,8 +627,13 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
     return { ok: false, error: "blocked-url" };
   }
   const incognito = Boolean(sender?.tab?.incognito);
+  const baseHints = { ...(msg.hints || {}), src: url };
+  const cacheKey =
+    typeof media.buildImageCacheKey === "function"
+      ? media.buildImageCacheKey(url, baseHints)
+      : url;
   if (!incognito) {
-    const cached = dmCacheGet(DM_IMG_CACHE, url);
+    const cached = dmCacheGet(DM_IMG_CACHE, cacheKey);
     if (cached !== undefined) return { ok: true, ...cached, cached: true };
   }
 
@@ -623,7 +648,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
     const svgText = new TextDecoder("utf-8", { fatal: false }).decode(res.buffer);
     const result = media.classifySvgMarkup(svgText);
     const out = { action: result.action, reason: result.reason };
-    if (!incognito) dmCacheSet(DM_IMG_CACHE, url, out, DM_IMG_CACHE_MAX);
+    if (!incognito) dmCacheSet(DM_IMG_CACHE, cacheKey, out, DM_IMG_CACHE_MAX);
     return { ok: true, ...out };
   }
 
@@ -639,7 +664,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
     const natH = bitmap.height;
     if (natW <= 2 || natH <= 2) {
       const out = { action: "none", reason: "degenerate" };
-      if (!incognito) dmCacheSet(DM_IMG_CACHE, url, out, DM_IMG_CACHE_MAX);
+      if (!incognito) dmCacheSet(DM_IMG_CACHE, cacheKey, out, DM_IMG_CACHE_MAX);
       return { ok: true, ...out };
     }
 
@@ -653,7 +678,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
     const imgData = ctx.getImageData(0, 0, sw, sh);
 
     const hints = {
-      ...(msg.hints || {}),
+      ...baseHints,
       naturalWidth: natW,
       naturalHeight: natH,
       src: url,
@@ -685,7 +710,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
     }
 
     const out = { action: classified.action, reason: classified.reason };
-    if (!incognito) dmCacheSet(DM_IMG_CACHE, url, out, DM_IMG_CACHE_MAX);
+    if (!incognito) dmCacheSet(DM_IMG_CACHE, cacheKey, out, DM_IMG_CACHE_MAX);
     return { ok: true, ...out };
   } catch (err) {
     return { ok: false, error: err?.message || "decode-failed" };
@@ -698,6 +723,7 @@ async function handleDarkmodeAnalyzeImage(msg, sender) {
 
 if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || typeof msg !== "object") return undefined;
     if (msg.type === "darkmode_fetch_css") {
       handleDarkmodeFetchCss(msg, sender)
         .then(sendResponse)
@@ -765,6 +791,7 @@ if (typeof module !== "undefined" && module.exports) {
     isPrivateOrLocalHost,
     isAllowedDarkmodeFetchUrl,
     fetchBoundedBytes,
+    setCapturedTabVolume,
     handleDarkmodeFetchCss,
     handleDarkmodeAnalyzeImage,
     BUILD_FILES,
