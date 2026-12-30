@@ -228,6 +228,8 @@ function createEngineHarness({ isTopFrame = true, corsSheets = [], probeResult =
 
   let storageCb = null;
   const processedShadows = [];
+  const clearedRoots = [];
+  const clearedMediaRoots = [];
 
   const ctx = {
     globalThis: null,
@@ -291,7 +293,7 @@ function createEngineHarness({ isTopFrame = true, corsSheets = [], probeResult =
       },
       media: {
         processMediaInRoot() {},
-        clearMediaInRoot() {},
+        clearMediaInRoot(root) { clearedMediaRoots.push(root); },
       },
       cssEngine: {
         BASE_STYLE_ID: "superlevels-darkmode-base",
@@ -304,7 +306,7 @@ function createEngineHarness({ isTopFrame = true, corsSheets = [], probeResult =
         applyComputedFallback() {},
         applyInlineStylesInRoot() {},
         clearFallbackOverrides() {},
-        clearRoot() {},
+        clearRoot(root) { clearedRoots.push(root); },
         suspendInlineOverrides: () => () => {},
       },
     },
@@ -322,7 +324,7 @@ function createEngineHarness({ isTopFrame = true, corsSheets = [], probeResult =
     return steps;
   }
 
-  return { document, styles, observers, sentMessages, timers, flushTimers, processedShadows, makeEl, head, body, storageCb };
+  return { document, styles, observers, sentMessages, timers, flushTimers, processedShadows, clearedRoots, clearedMediaRoots, makeEl, head, body, storageCb };
 }
 
 test("engine settles on 49 cross-origin stylesheets without eviction/refetch loop", () => {
@@ -337,6 +339,31 @@ test("engine settles on 49 cross-origin stylesheets without eviction/refetch loo
   const steps = h.flushTimers(200);
   assert.ok(steps < 200, `expected engine to settle, ran ${steps} timer callbacks`);
   assert.equal(h.sentMessages.length, 48, `expected 48 capped fetches, got ${h.sentMessages.length}`);
+});
+
+test("engine prunes inactive cached CORS stylesheets so SPA replacement sheets are fetched", () => {
+  const makeCorsSheet = (i) => ({
+    href: `https://cdn.example.com/s${i}.css`,
+    ownerNode: null,
+    get cssRules() {
+      throw new Error("SecurityError");
+    },
+  });
+  const initialSheets = Array.from({ length: 48 }, (_, i) => makeCorsSheet(i));
+  const h = createEngineHarness({ corsSheets: initialSheets });
+  h.flushTimers(200);
+  assert.equal(h.sentMessages.length, 48);
+
+  // Simulate SPA navigation: old 48 sheets removed, replacement sheet added
+  const replacementUrl = "https://cdn.example.com/s48.css";
+  h.document.styleSheets = [makeCorsSheet(48)];
+  const headObs = h.observers.find((o) => o.target === h.head);
+  assert.ok(headObs);
+  headObs.cb([{ type: "childList", target: h.head, addedNodes: [h.makeEl("link")], removedNodes: [] }]);
+  h.flushTimers(200);
+
+  const fetchedUrls = h.sentMessages.map((m) => m.url);
+  assert.ok(fetchedUrls.includes(replacementUrl), "replacement CORS sheet must be fetched after old sheets are removed");
 });
 
 test("engine rejects native dark mode with short dark-on-dark text (<p>Balance</p>)", () => {
@@ -392,7 +419,7 @@ test("engine reacts to style.textContent replacement, direct shadow hosts, and p
   h.flushTimers(20);
   assert.ok(h.processedShadows.includes(sr), "direct shadow host must be processed");
 
-  // 3. removing shadow host without adding nodes disconnects its observer
+  // 3. removing shadow host without adding nodes disconnects its observer and clears injected styles/media
   const srObs = h.observers.find((o) => o.target === sr);
   assert.ok(srObs && !srObs.disconnected);
   host.isConnected = false;
@@ -400,6 +427,8 @@ test("engine reacts to style.textContent replacement, direct shadow hosts, and p
   bodyObs.cb([{ type: "childList", target: h.body, addedNodes: [], removedNodes: [host] }]);
   h.flushTimers(20);
   assert.equal(srObs.disconnected, true, "detached shadow root observer must be disconnected");
+  assert.ok(h.clearedRoots.includes(sr), "detached shadow root must clear injected CSS");
+  assert.ok(h.clearedMediaRoots.includes(sr), "detached shadow root must clear injected media attributes");
 });
 
 test("popup cookie save preserves original on invalid SameSite and rename failure; redirects leave null status unknown; brightness reset cancels pending timer", async () => {
@@ -418,13 +447,14 @@ test("popup cookie save preserves original on invalid SameSite and rename failur
       if (sel === ".cookie-actions") return { before(el) { item._err = el; } };
       if (sel === '[data-field="name"]') return { value: item._name };
       if (sel === '[data-field="value"]') return { value: "v2" };
-      if (sel === '[data-field="domain"]') return { value: "example.com" };
+      if (sel === '[data-field="domain"]') return { value: item._domain };
       if (sel === '[data-field="path"]') return { value: "/" };
       if (sel === '[data-field="sameSite"]') return { value: item._sameSite };
       return null;
     },
     appendChild(el) { item._err = el; },
     _name: "sid",
+    _domain: "example.com",
     _sameSite: "invalid",
     _err: null,
   };
@@ -467,6 +497,17 @@ test("popup cookie save preserves original on invalid SameSite and rename failur
   assert.equal(setCalls.length, 2);
   assert.equal(removed.length, 1);
   assert.equal(removed[0].name, "sid");
+
+  // Adding a leading dot to a host-only cookie's domain must NOT delete it
+  item._name = "sid";
+  item._domain = ".example.com";
+  item._sameSite = "lax";
+  cookieCtx.chrome.cookies.set = async (arg) => {
+    setCalls.push(arg);
+    return { ...arg, domain: "example.com", hostOnly: true };
+  };
+  await cookieCtx.saveCookie(0);
+  assert.equal(removed.length, 1, "leading dot on host-only cookie must not trigger remove()");
 
   // Redirects: finalStatus: null must not render as 200
   const rStart = code.indexOf("function redactUrlForDisplay");

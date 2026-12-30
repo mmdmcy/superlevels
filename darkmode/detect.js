@@ -1460,19 +1460,22 @@
     let sampled = 0;
     const MAX_SAMPLES = 40;
     const MAX_SCAN = 200;
-    const scanLimit = Math.min(nodes.length, MAX_SCAN);
+    const MAX_WALK = 2000;
+    const walkLimit = Math.min(nodes.length, MAX_WALK);
+    let scanned = 0;
 
-    for (let i = 0; i < scanLimit && sampled < MAX_SAMPLES; i++) {
+    for (let i = 0; i < walkLimit && scanned < MAX_SCAN && sampled < MAX_SAMPLES; i++) {
       const el = nodes[i];
       if (!el || isInternalElement(el)) continue;
+      const len = directTextLength(el);
+      if (len < 3) continue;
       if (
         typeof el.closest === "function" &&
         el.closest('button, [role="button"]')
       ) {
         continue;
       }
-      const len = directTextLength(el);
-      if (len < 3) continue;
+      scanned++;
       const rect = el.getBoundingClientRect?.();
       if (rect && (rect.width < 10 || rect.height < 8)) continue;
       const style = win.getComputedStyle(el);

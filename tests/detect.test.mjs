@@ -885,6 +885,29 @@ test("detectPageTheme samples visible direct text in div containers", () => {
   assert.ok(res.signals.darkTextShare >= 0.9, `expected darkTextShare >= 0.9, got ${res.signals.darkTextShare}`);
 });
 
+test("detectPageTheme does not let 250 empty divs exhaust the text sampling budget", () => {
+  const emptyDivs = Array.from({ length: 250 }, () =>
+    makeEl("div", {
+      rect: makeRect(400, 24, 20, 20),
+      style: { color: "#000000", display: "block", visibility: "visible", opacity: "1" },
+    })
+  );
+  const realText = makeEl("p", {
+    rect: makeRect(400, 24, 20, 20),
+    style: { color: "#000000", display: "block", visibility: "visible", opacity: "1" },
+  });
+  realText.childNodes = [{ nodeType: 3, nodeValue: "Unreadable dark paragraph after empty wrappers" }];
+  const body = makeEl("body", {
+    style: { backgroundColor: "#111111" },
+    children: [...emptyDivs, realText],
+  });
+  const html = makeEl("html", { children: [body] });
+  const doc = makeDoc({ html, body, styleSheets: [{}] });
+  const res = detectPageTheme(doc, { osPrefersDark: false });
+  assert.ok(res.signals.textWeight >= 20, `expected textWeight >= 20 after empty divs, got ${res.signals.textWeight}`);
+  assert.ok(res.signals.darkTextShare >= 0.9, `expected darkTextShare >= 0.9, got ${res.signals.darkTextShare}`);
+});
+
 test("extractPrefersDarkFromCssText handles double parens, :where(:root), and not (prefers-color-scheme: light)", () => {
   const doubleParen =
     "@media ((prefers-color-scheme: dark) and (min-width: 768px)) { :where(:root) { --bg: #111; background: #111; color: #eee; } }";

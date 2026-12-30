@@ -771,6 +771,29 @@ test("processInlineSvg avoids double-counting fill-opacity, preserves CSS fill n
     assert.equal(chartRes.action, "invert-diagram");
     assert.equal(bgRect.getAttribute("data-sl-svg-bg"), "1");
     assert.equal(linePath.getAttribute("data-sl-svg-stroke"), "1");
+
+    // 4. CSS-defined colored, hidden, or gradient stroke must override inheritedDarkStroke
+    const cssStrokeSvg = makeSvgEl("svg", { viewBox: "0 0 100 100", stroke: "black", fill: "none" });
+    const bgRect2 = makeSvgEl("rect", { width: "100", height: "100", fill: "#ffffff" }, cssStrokeSvg);
+    const inheritedPath = makeSvgEl("path", { d: "M0 20 L100 20" }, cssStrokeSvg);
+    const coloredPath = makeSvgEl("path", { d: "M0 40 L100 40" }, cssStrokeSvg);
+    const hiddenPath = makeSvgEl("path", { d: "M0 60 L100 60" }, cssStrokeSvg);
+    const gradStrokePath = makeSvgEl("path", { d: "M0 80 L100 80" }, cssStrokeSvg);
+    cssStrokeSvg.querySelectorAll = (sel) =>
+      sel.includes("rect") ? [bgRect2, inheritedPath, coloredPath, hiddenPath, gradStrokePath] : [];
+    globalThis.getComputedStyle = (el) => {
+      const base = { display: "inline", visibility: "visible", opacity: "1", fillOpacity: "1", strokeOpacity: "1", fill: "none" };
+      if (el === coloredPath) return { ...base, stroke: "rgb(220, 38, 38)" };
+      if (el === hiddenPath) return { ...base, stroke: "none" };
+      if (el === gradStrokePath) return { ...base, stroke: 'url("#sgrad")' };
+      return { ...base, stroke: "rgb(0, 0, 0)" };
+    };
+    const chartRes2 = media.processMediaElement(cssStrokeSvg, { assumeDark: true });
+    assert.equal(chartRes2.action, "invert-diagram");
+    assert.equal(inheritedPath.getAttribute("data-sl-svg-stroke"), "1");
+    assert.equal(coloredPath.getAttribute("data-sl-svg-stroke"), null);
+    assert.equal(hiddenPath.getAttribute("data-sl-svg-stroke"), null);
+    assert.equal(gradStrokePath.getAttribute("data-sl-svg-stroke"), null);
   } finally {
     globalThis.getComputedStyle = origGcs;
   }
@@ -788,4 +811,57 @@ test("buildImageCacheKey separates avatar and QR hints from bare URLs", () => {
   assert.notEqual(avatarKey, plainKey);
   assert.notEqual(qrKey, avatarKey);
   assert.equal(circularKey, avatarKey);
+});
+
+test("delayed image classification callback ignores stale result when hints change for same URL", async () => {
+  const origChrome = globalThis.chrome;
+  const origDoc = globalThis.document;
+  const origGcs = globalThis.getComputedStyle;
+  let resolveFirst;
+  const attrs = new Map();
+
+  try {
+    globalThis.document = { createElement: () => ({ width: 0, height: 0, getContext: () => null }) };
+    globalThis.getComputedStyle = () => ({ borderRadius: "0px" });
+    globalThis.chrome = {
+      runtime: {
+        lastError: null,
+        sendMessage: (_msg, cb) => {
+          resolveFirst = () => cb({ ok: true, action: "invert-diagram", reason: "diagram" });
+        },
+      },
+    };
+
+    const img = {
+      nodeType: 1,
+      tagName: "IMG",
+      complete: true,
+      isConnected: true,
+      naturalWidth: 200,
+      naturalHeight: 200,
+      src: "https://cdn.example.com/shared-hint-test.png",
+      currentSrc: "https://cdn.example.com/shared-hint-test.png",
+      className: "doc-img",
+      getAttribute: (k) => (k === "alt" ? img._alt : attrs.get(k) || null),
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      removeAttribute: (k) => attrs.delete(k),
+      _alt: "diagram",
+    };
+
+    media.processMediaElement(img);
+    assert.equal(typeof resolveFirst, "function");
+
+    // Simulate SPA reusing same <img> URL with updated QR/avatar hint and newer classification
+    img._alt = "Scan QR code";
+    img.setAttribute("data-sl-media", "qr-preserve");
+
+    resolveFirst();
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(img.getAttribute("data-sl-media"), "qr-preserve", "stale callback must not overwrite newer hint classification");
+  } finally {
+    globalThis.chrome = origChrome;
+    globalThis.document = origDoc;
+    globalThis.getComputedStyle = origGcs;
+  }
 });

@@ -1250,6 +1250,27 @@
     return promise;
   }
 
+  function getImageHints(el, src) {
+    let isCircularAvatar = false;
+    try {
+      if (typeof getComputedStyle === "function" && el.naturalWidth <= 128 && el.naturalHeight <= 128) {
+        const br = getComputedStyle(el).borderRadius || "";
+        if (br.includes("50%") || br.includes("9999") || br.includes("999px")) {
+          isCircularAvatar = true;
+        }
+      }
+    } catch (_) {}
+
+    return {
+      naturalWidth: el.naturalWidth,
+      naturalHeight: el.naturalHeight,
+      alt: el.getAttribute("alt") || "",
+      className: typeof el.className === "string" ? el.className : "",
+      src,
+      isAvatar: isCircularAvatar,
+    };
+  }
+
   function processImageElement(el, options) {
     if (!el.complete || el.naturalWidth === 0) {
       if (loadListeners && !loadListeners.has(el)) {
@@ -1267,24 +1288,7 @@
     }
 
     const src = el.currentSrc || el.src || "";
-    let isCircularAvatar = false;
-    try {
-      if (typeof getComputedStyle === "function" && el.naturalWidth <= 128 && el.naturalHeight <= 128) {
-        const br = getComputedStyle(el).borderRadius || "";
-        if (br.includes("50%") || br.includes("9999") || br.includes("999px")) {
-          isCircularAvatar = true;
-        }
-      }
-    } catch (_) {}
-
-    const hints = {
-      naturalWidth: el.naturalWidth,
-      naturalHeight: el.naturalHeight,
-      alt: el.getAttribute("alt") || "",
-      className: typeof el.className === "string" ? el.className : "",
-      src,
-      isAvatar: isCircularAvatar,
-    };
+    const hints = getImageHints(el, src);
 
     const cacheKey = buildImageCacheKey(src, hints);
     const cached = cacheGet(cacheKey);
@@ -1354,8 +1358,11 @@
     const bgPromise = analyzeCrossOrigin(src, hints, cacheKey);
     if (bgPromise) {
       bgPromise.then((res) => {
+        if (!res || !el.isConnected) return;
         const latestSrc = el.currentSrc || el.src || "";
-        if (res && el.isConnected && latestSrc === src) applyMediaAction(el, res);
+        if (latestSrc !== src) return;
+        const latestKey = buildImageCacheKey(latestSrc, getImageHints(el, latestSrc));
+        if (latestKey === cacheKey) applyMediaAction(el, res);
       });
     }
     return null;
@@ -1592,12 +1599,28 @@
             rgbLuma(rootStroke.r, rootStroke.g, rootStroke.b) < LUMA_DARK &&
             rgbChroma(rootStroke.r, rootStroke.g, rootStroke.b) <= CHROMA_CHROMATIC
         );
+      const cssNonSolidStroke = Boolean(
+        cs && typeof cs.stroke === "string" && (cs.stroke === "none" || /^url\(/i.test(cs.stroke))
+      );
+      const cssStrokeColor =
+        cs && typeof cs.stroke === "string" && cs.stroke && !cssNonSolidStroke
+          ? parseColor(cs.stroke)
+          : null;
+      const cssStrokeOverridesRoot = Boolean(
+        cssNonSolidStroke ||
+          (cssStrokeColor &&
+            (cssStrokeColor.currentColor ||
+              cssStrokeColor.a < 0.05 ||
+              rgbLuma(cssStrokeColor.r, cssStrokeColor.g, cssStrokeColor.b) >= LUMA_DARK ||
+              rgbChroma(cssStrokeColor.r, cssStrokeColor.g, cssStrokeColor.b) > CHROMA_CHROMATIC))
+      );
       const implicitDark =
         effFillOp > 0.05 &&
         !cssNonSolidFill &&
         ((!fillRaw && !strokeRaw && !rootFillRaw && !rootStrokeRaw && tag !== "line") ||
           (!fillRaw && rootDarkFill && tag !== "line"));
-      const inheritedDarkStroke = effStrokeOp > 0.05 && !strokeRaw && rootDarkStroke;
+      const inheritedDarkStroke =
+        effStrokeOp > 0.05 && !strokeRaw && !cssStrokeOverridesRoot && rootDarkStroke;
       if (fill) tally(fill);
       if (stroke) tally(stroke);
       if (implicitDark) darkCount++;

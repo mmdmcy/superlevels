@@ -288,8 +288,14 @@ async function saveCookie(idx) {
     return;
   }
 
+  const origNormDomain = original.domain.replace(/^\./, "").toLowerCase();
+  const savedNormDomain = (saved.domain ?? domain).replace(/^\./, "").toLowerCase();
+  const savedName = saved.name ?? name;
+  const savedPath = saved.path ?? path;
   const identityChanged =
-    name !== original.name || domain !== original.domain || path !== original.path;
+    savedName !== original.name ||
+    savedNormDomain !== origNormDomain ||
+    savedPath !== original.path;
   if (identityChanged) {
     const oldUrl = `${protocol}://${original.domain.replace(/^\./, "")}${original.path}`;
     await chrome.cookies.remove({ url: oldUrl, name: original.name });

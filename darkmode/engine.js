@@ -101,18 +101,12 @@
   function pruneDetachedShadowRoots() {
     for (const sr of Array.from(processedShadowRoots)) {
       if (!sr.host || !sr.host.isConnected) {
-        const obs = shadowObservers.get(sr);
-        if (obs) {
-          try { obs.disconnect(); } catch {}
-          shadowObservers.delete(sr);
-        }
-        processedShadowRoots.delete(sr);
+        clearShadowRoot(sr);
       }
     }
-    for (const [sr, obs] of Array.from(shadowObservers.entries())) {
+    for (const [sr] of Array.from(shadowObservers.entries())) {
       if (!sr.host || !sr.host.isConnected) {
-        try { obs.disconnect(); } catch {}
-        shadowObservers.delete(sr);
+        clearShadowRoot(sr);
       }
     }
     for (const sr of Array.from(dirtyShadowRoots)) {
@@ -351,9 +345,51 @@
     return hrefs;
   }
 
+  function pruneInactiveCorsStylesheets() {
+    if (corsCssMap.size < MAX_CORS_CSS_ENTRIES && corsCssMap.size + corsPending.size < MAX_CORS_CSS_ENTRIES) {
+      return 0;
+    }
+    const active = new Set();
+    const collectFromRoot = (root) => {
+      const sheets = root && root.styleSheets;
+      if (!sheets) return;
+      for (const sheet of Array.from(sheets)) {
+        const owner = sheet && sheet.ownerNode;
+        if (owner && owner.id && owner.id.startsWith("superlevels-")) continue;
+        if (sheet && sheet.href) active.add(sheet.href);
+      }
+    };
+    collectFromRoot(document);
+    for (const sr of processedShadowRoots) {
+      if (sr && sr.host && sr.host.isConnected) collectFromRoot(sr);
+    }
+    if (typeof document.querySelectorAll === "function") {
+      const links = document.querySelectorAll('link[rel~="stylesheet"][href]');
+      for (const link of Array.from(links)) {
+        if (link.id && link.id.startsWith("superlevels-")) continue;
+        if (link.href) active.add(link.href);
+      }
+    }
+    let pruned = 0;
+    for (const cachedHref of Array.from(corsCssMap.keys())) {
+      if (!active.has(cachedHref)) {
+        corsCssMap.delete(cachedHref);
+        pruned++;
+      }
+    }
+    if (pruned > 0) {
+      corsEvicted.clear();
+    }
+    return pruned;
+  }
+
   function requestCorsStylesheets(hrefs) {
     if (!hrefs || !hrefs.length) return;
     if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) return;
+
+    if (corsCssMap.size + corsPending.size >= MAX_CORS_CSS_ENTRIES) {
+      pruneInactiveCorsStylesheets();
+    }
 
     let launched = 0;
     for (const href of hrefs) {
@@ -390,8 +426,11 @@
             }
             corsFailures.delete(href);
             if (!corsCssMap.has(href) && corsCssMap.size >= MAX_CORS_CSS_ENTRIES) {
-              if (corsEvicted.size < MAX_CORS_EVICTED_ENTRIES) corsEvicted.add(href);
-              return;
+              pruneInactiveCorsStylesheets();
+              if (corsCssMap.size >= MAX_CORS_CSS_ENTRIES) {
+                if (corsEvicted.size < MAX_CORS_EVICTED_ENTRIES) corsEvicted.add(href);
+                return;
+              }
             }
             corsCssMap.set(href, resp.css);
             scheduleEvaluate(30);
