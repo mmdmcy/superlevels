@@ -6,18 +6,19 @@
   <title>SuperLevels</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      width: 600px;
-      max-width: 100vw;
-      min-width: 320px;
-      height: 500px;
-      max-height: 100vh;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-      background: #1a1a2e;
-      color: #e0e0e0;
-      display: flex;
-      flex-direction: column;
+    html, body {
+      width: 620px;
+      min-width: 620px;
+      height: 520px;
+      min-height: 520px;
       overflow: hidden;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #141624;
+      color: #e6e8f0;
+      display: flex;
+      flex-direction: row;
     }
 
     button:focus-visible,
@@ -26,50 +27,71 @@
     select:focus-visible,
     dialog:focus-visible {
       outline: 2px solid #ff90a4;
-      outline-offset: 2px;
+      outline-offset: -2px;
     }
     .big-switch input:focus-visible + .big-slider {
       outline: 2px solid #ff90a4;
       outline-offset: 2px;
     }
 
-    /* ── Top nav ── */
+    /* ── Left navigation rail ── */
     .nav {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
-      background: #0f0f23;
-      border-bottom: 1px solid #2a2a4a;
+      width: 176px;
       flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 8px 0;
+      background: #0d0f1a;
+      border-right: 1px solid #252942;
+      overflow-y: auto;
     }
     .nav button {
-      padding: 8px 6px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 10px 12px;
       background: none;
       border: none;
+      border-left: 3px solid transparent;
       color: #b4b8c9;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 500;
+      text-align: left;
+      white-space: nowrap;
       cursor: pointer;
-      border-bottom: 3px solid transparent;
-      transition: all 0.2s;
+      transition: background 0.12s, color 0.12s, border-color 0.12s;
     }
-    .nav button:hover { color: #fff; background: rgba(255,255,255,0.04); }
+    .nav button:hover {
+      color: #fff;
+      background: rgba(255, 255, 255, 0.05);
+    }
     .nav button.active {
       color: #fff;
       font-weight: 700;
-      background: #1e2342;
-      border-bottom-color: #ff90a4;
+      background: #1d223c;
+      border-left-color: #ff90a4;
     }
-    .nav button.active::before {
-      content: "▸ ";
+    .nav button.active::after {
+      content: "▸";
+      margin-left: auto;
       color: #ff90a4;
+      font-size: 11px;
     }
 
     /* ── Pages ── */
-    .page { display: none; flex-direction: column; flex: 1; overflow: hidden; }
+    .page {
+      display: none;
+      flex-direction: column;
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      overflow: hidden;
+    }
     .page.active { display: flex; }
-    .page-body { flex: 1; overflow-y: auto; padding: 14px; }
-    .page-body::-webkit-scrollbar { width: 4px; }
-    .page-body::-webkit-scrollbar-thumb { background: #333; border-radius: 4px; }
+    .page-body { flex: 1; overflow-y: auto; padding: 18px 20px; }
+    .page-body::-webkit-scrollbar { width: 5px; }
+    .page-body::-webkit-scrollbar-thumb { background: #303552; border-radius: 4px; }
 
     /* ── Shared ── */
     h2 {
@@ -610,10 +632,10 @@
     /* ── Add cookie modal ── */
     dialog.modal {
       margin: auto;
-      background: #1a1a2e; border: 1px solid #2a2a4a;
-      border-radius: 10px; padding: 16px; width: min(320px, 92vw);
-      max-height: 420px; overflow-y: auto;
-      color: #e0e0e0;
+      background: #141624; border: 1px solid #2a2a4a;
+      border-radius: 10px; padding: 16px; width: 340px; max-width: calc(100% - 32px);
+      max-height: 440px; overflow-y: auto;
+      color: #e6e8f0;
     }
     dialog.modal::backdrop {
       background: rgba(0,0,0,0.6);

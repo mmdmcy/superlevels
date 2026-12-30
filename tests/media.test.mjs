@@ -588,7 +588,7 @@ test("processMediaElement & clearMediaInRoot: never touches <picture>/<video> an
   svgImg.naturalHeight = 24;
   svgImg.src = `data:image/svg+xml,${encodeURIComponent('<svg viewBox="0 0 24 24"><path fill="#000" d="M0 0h24v24z"/></svg>')}`;
   const container = makeMockEl("div");
-  container.querySelectorAll = (sel) => (sel === "img, canvas, svg" ? [svgImg] : []);
+  container.querySelectorAll = (sel) => (sel.includes("img") ? [svgImg] : []);
   processMediaInRoot(container);
   assert.equal(svgImg.getAttribute("data-sl-media"), "invert-mono");
 });
@@ -862,6 +862,61 @@ test("delayed image classification callback ignores stale result when hints chan
   } finally {
     globalThis.chrome = origChrome;
     globalThis.document = origDoc;
+    globalThis.getComputedStyle = origGcs;
+  }
+});
+
+test("processMediaElement neutralizes darkening mix-blend-mode and background-blend-mode, and clearMediaInRoot cleans up", () => {
+  const origGcs = globalThis.getComputedStyle;
+  try {
+    function makeEl(tag, parent = null) {
+      const attrs = new Map();
+      return {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        parentElement: parent,
+        complete: false,
+        naturalWidth: 0,
+        naturalHeight: 0,
+        className: "",
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        setAttribute: (k, v) => attrs.set(k, String(v)),
+        removeAttribute: (k) => attrs.delete(k),
+        hasAttribute: (k) => attrs.has(k),
+        addEventListener: () => {},
+        querySelectorAll: () => [],
+      };
+    }
+
+    const wrapper = makeEl("div");
+    const productImg = makeEl("img", wrapper);
+    const screenImg = makeEl("img");
+    const bgCard = makeEl("div");
+
+    globalThis.getComputedStyle = (el) => {
+      if (el === productImg) return { mixBlendMode: "darken", backgroundBlendMode: "normal" };
+      if (el === wrapper) return { mixBlendMode: "multiply", backgroundBlendMode: "normal" };
+      if (el === screenImg) return { mixBlendMode: "screen", backgroundBlendMode: "normal" };
+      if (el === bgCard) return { mixBlendMode: "normal", backgroundBlendMode: "color-burn", backgroundImage: "none" };
+      return { mixBlendMode: "normal", backgroundBlendMode: "normal" };
+    };
+
+    media.processMediaElement(productImg);
+    media.processMediaElement(screenImg);
+    media.processMediaElement(bgCard);
+
+    assert.equal(productImg.getAttribute("data-sl-unblend"), "1");
+    assert.equal(wrapper.getAttribute("data-sl-unblend"), "1");
+    assert.equal(screenImg.hasAttribute("data-sl-unblend"), false);
+    assert.equal(bgCard.getAttribute("data-sl-unblend-bg"), "1");
+
+    const root = makeEl("div");
+    root.querySelectorAll = () => [productImg, wrapper, bgCard];
+    media.clearMediaInRoot(root);
+    assert.equal(productImg.hasAttribute("data-sl-unblend"), false);
+    assert.equal(wrapper.hasAttribute("data-sl-unblend"), false);
+    assert.equal(bgCard.hasAttribute("data-sl-unblend-bg"), false);
+  } finally {
     globalThis.getComputedStyle = origGcs;
   }
 });

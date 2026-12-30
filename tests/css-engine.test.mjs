@@ -220,11 +220,13 @@ test("module contract: exports, globalThis namespace, and zero stray globals", (
   assert.deepEqual(added, []);
   assert.equal(globalThis.__SuperLevelsDark.cssEngine, cssEngine);
 
+  assert.equal(cssEngine.BASE_DEFAULTS_STYLE_ID, "superlevels-darkmode-defaults");
   assert.equal(cssEngine.BASE_STYLE_ID, "superlevels-darkmode-base");
   assert.equal(cssEngine.DYNAMIC_STYLE_ID, "superlevels-darkmode-dynamic");
   assert.equal(cssEngine.NATIVE_STYLE_ID, "superlevels-darkmode-native");
 
   for (const fn of [
+    "buildBaseDefaultsCss",
     "buildBaseCss",
     "extractImportUrls",
     "collectVarRoles",
@@ -241,24 +243,33 @@ test("module contract: exports, globalThis namespace, and zero stray globals", (
 });
 
 // ---------------------------------------------------------------------------
-// 2. buildBaseCss(false) and buildBaseCss(true)
+// 2. buildBaseDefaultsCss(), buildBaseCss(false), and buildBaseCss(true)
 // ---------------------------------------------------------------------------
-test("buildBaseCss(false) emits document dark base + non-destructive override rules", () => {
+test("buildBaseDefaultsCss() wraps UA defaults in @layer superlevels-base so author @layers win", () => {
+  const defaults = cssEngine.buildBaseDefaultsCss();
+  assert.match(defaults, /^@layer superlevels-base \{/);
+  assert.match(defaults, /:where\(html\.sl-dark-active\) \{ background-color: #141519; color: #e3e6ec; \}/);
+  assert.match(defaults, /:where\(html\.sl-dark-active\) :where\(body\) \{ color: #e3e6ec; \}/);
+  assert.match(defaults, /:where\(html\.sl-dark-active\) :where\(a:link\) \{ color: #7ca9ff; \}/);
+  assert.match(defaults, /:where\(html\.sl-dark-active\) :where\(a:visited\) \{ color: #b19bff; \}/);
+  assert.match(defaults, /scrollbar-color: #3a3f4b #141519/);
+});
+
+test("buildBaseCss(false) emits document dark overrides + unblend rules without unlayered UA defaults", () => {
   const css = cssEngine.buildBaseCss(false);
   assert.match(css, /:root, html\.sl-dark-active \{ color-scheme: dark !important; \}/);
-  assert.match(css, /:where\(html\.sl-dark-active\) \{ background-color: #141519; color: #e3e6ec; \}/);
-  assert.match(css, /:where\(html\.sl-dark-active\) :where\(body\) \{ color: #e3e6ec; \}/);
-  assert.match(css, /:where\(html\.sl-dark-active\) :where\(a:link\) \{ color: #7ca9ff; \}/);
-  assert.match(css, /:where\(html\.sl-dark-active\) :where\(a:visited\) \{ color: #b19bff; \}/);
+  assert.doesNotMatch(css, /:where\(html\.sl-dark-active\) :where\(button/);
+  assert.doesNotMatch(css, /:where\(html\.sl-dark-active\) :where\(a:link\)/);
   assert.match(css, /::selection \{ background-color: #264f78 !important; color: #f1f5f9 !important; \}/);
   assert.match(css, /-webkit-autofill/);
-  assert.match(css, /scrollbar-color: #3a3f4b #141519/);
   assert.match(css, /:fullscreen.*filter: none !important/);
   assert.match(css, /\[data-sl-bg\] \{ background-color: var\(--sl-bg\) !important; \}/);
   assert.match(css, /\[data-sl-fg\] \{ color: var\(--sl-fg\) !important; \}/);
   assert.match(css, /\[data-sl-bd\] \{ border-color: var\(--sl-bd\) !important; \}/);
   assert.match(css, /\[data-sl-bgi\] \{ background-image: var\(--sl-bgi\) !important; \}/);
   assert.match(css, /\[data-sl-shadow\] \{ box-shadow: var\(--sl-shadow\) !important; \}/);
+  assert.match(css, /\[data-sl-unblend\] \{ mix-blend-mode: normal !important; \}/);
+  assert.match(css, /\[data-sl-unblend-bg\] \{ background-blend-mode: normal !important; \}/);
   assert.match(css, /\[data-sl-media="invert-mono"\]/);
   assert.match(css, /\[data-sl-media="invert-diagram"\]/);
   assert.match(css, /\[data-sl-media="dim-bright"\]/);
@@ -1039,4 +1050,54 @@ test("applyComputedFallback escalates unconditionally when author !important def
   cssEngine.clearRoot(doc);
   assert.equal(stickyTh.hasAttribute("data-sl-esc"), false);
   assert.equal(stickyTh.style.getPropertyValue("background-color"), "");
+});
+
+test("rewriteCssText and inline styles neutralize darkening blend modes while preserving screen/lighten", () => {
+  const css = `
+    .mix-blend-darken { mix-blend-mode: darken; }
+    .product-img { mix-blend-mode: multiply; }
+    .burn { mix-blend-mode: color-burn; }
+    .glow { mix-blend-mode: screen; }
+    .layered-bg { background-blend-mode: multiply, screen; }
+  `;
+  const res = cssEngine.rewriteCssText(css, color);
+  assert.match(res.css, /\.mix-blend-darken \{ mix-blend-mode: normal; \}/);
+  assert.match(res.css, /\.product-img \{ mix-blend-mode: normal; \}/);
+  assert.match(res.css, /\.burn \{ mix-blend-mode: normal; \}/);
+  assert.doesNotMatch(res.css, /\.glow/);
+  assert.match(res.css, /\.layered-bg \{ background-blend-mode: normal, screen; \}/);
+
+  const img = createMockElement("img", { style: { "mix-blend-mode": "darken" } });
+  const card = createMockElement("div", { style: { "background-blend-mode": "multiply" } });
+  const screenEl = createMockElement("img", { style: { "mix-blend-mode": "screen" } });
+  const doc = createMockDocument({ bodyChildren: [img, card, screenEl] });
+  // Ensure head supports insertBefore to test prepending BASE_DEFAULTS_STYLE_ID before author styles
+  const authorStyle = createMockElement("style", { id: "author-sheet" });
+  doc.head.appendChild(authorStyle);
+  doc.head.insertBefore = (child, ref) => {
+    child.parentNode = doc.head;
+    child.parentElement = doc.head;
+    const idx = ref ? doc.head.children.indexOf(ref) : -1;
+    if (idx === -1) {
+      doc.head.children.push(child);
+      doc.head.childNodes.push(child);
+    } else {
+      doc.head.children.splice(idx, 0, child);
+      doc.head.childNodes.splice(idx, 0, child);
+    }
+    doc.head.firstChild = doc.head.children[0] || null;
+    return child;
+  };
+  doc.head.firstChild = authorStyle;
+
+  cssEngine.applyDynamicToRoot(doc, color);
+  assert.equal(doc.head.children[0].id, cssEngine.BASE_DEFAULTS_STYLE_ID);
+  assert.equal(img.getAttribute("data-sl-unblend"), "1");
+  assert.equal(card.getAttribute("data-sl-unblend-bg"), "1");
+  assert.equal(screenEl.hasAttribute("data-sl-unblend"), false);
+
+  cssEngine.clearRoot(doc);
+  assert.equal(doc.getElementById(cssEngine.BASE_DEFAULTS_STYLE_ID), null);
+  assert.equal(img.hasAttribute("data-sl-unblend"), false);
+  assert.equal(card.hasAttribute("data-sl-unblend-bg"), false);
 });

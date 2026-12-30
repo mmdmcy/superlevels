@@ -1,9 +1,12 @@
 (function () {
   "use strict";
 
+  const BASE_DEFAULTS_STYLE_ID = "superlevels-darkmode-defaults";
   const BASE_STYLE_ID = "superlevels-darkmode-base";
   const DYNAMIC_STYLE_ID = "superlevels-darkmode-dynamic";
   const NATIVE_STYLE_ID = "superlevels-darkmode-native";
+
+  const DARKENING_BLEND_MODES = new Set(["darken", "multiply", "color-burn", "plus-darker"]);
 
   const MAX_NEST_DEPTH = 32;
   const MAX_VAR_PROPAGATION_PASSES = 8;
@@ -144,6 +147,25 @@
   }
 
   // --- Base CSS ---
+  function buildBaseDefaultsCss() {
+    // Wrapped in @layer superlevels-base and prepended before author stylesheets so
+    // browser UA defaults become dark while EVERY author @layer (e.g. Tailwind v4
+    // @layer base / @layer utilities) and unlayered rule cleanly wins over these defaults.
+    return [
+      "@layer superlevels-base {",
+      "  :where(html.sl-dark-active) { background-color: #141519; color: #e3e6ec; }",
+      "  :where(html.sl-dark-active) :where(body) { color: #e3e6ec; }",
+      "  :where(html.sl-dark-active) :where(a:link) { color: #7ca9ff; }",
+      "  :where(html.sl-dark-active) :where(a:visited) { color: #b19bff; }",
+      "  :where(html.sl-dark-active) :where(input, textarea, select, button) { color-scheme: dark; }",
+      '  :where(html.sl-dark-active) :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]), textarea, select) { background-color: #1b1d23; color: #e3e6ec; border-color: #363a45; }',
+      '  :where(html.sl-dark-active) :where(button, input[type="button"], input[type="submit"], input[type="reset"]) { background-color: #252831; color: #e3e6ec; border-color: #3a3f4b; }',
+      "  :where(html.sl-dark-active) ::placeholder { color: #909398; }",
+      "  :where(html.sl-dark-active) { scrollbar-color: #3a3f4b #141519; }",
+      "}",
+    ].join("\n");
+  }
+
   function buildBaseCss(isShadowRoot) {
     const shared = [
       "[data-sl-bg][data-sl-bg][data-sl-bg] { background-color: var(--sl-bg) !important; }",
@@ -156,6 +178,8 @@
       "[data-sl-bd-l][data-sl-bd-l][data-sl-bd-l] { border-left-color: var(--sl-bd-l) !important; }",
       "[data-sl-bgi][data-sl-bgi][data-sl-bgi] { background-image: var(--sl-bgi) !important; }",
       "[data-sl-shadow][data-sl-shadow][data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }",
+      "[data-sl-unblend][data-sl-unblend][data-sl-unblend] { mix-blend-mode: normal !important; }",
+      "[data-sl-unblend-bg][data-sl-unblend-bg][data-sl-unblend-bg] { background-blend-mode: normal !important; }",
       '[data-sl-media="invert-mono"] { filter: invert(1) hue-rotate(180deg) brightness(0.92) !important; }',
       '[data-sl-media="invert-diagram"] { filter: invert(0.92) hue-rotate(180deg) contrast(0.95) !important; }',
       '[data-sl-media="dim-bright"] { filter: brightness(0.88) contrast(0.97) !important; }',
@@ -173,21 +197,27 @@
 
     const docRules = [
       ":root, html.sl-dark-active { color-scheme: dark !important; }",
-      ":where(html.sl-dark-active) { background-color: #141519; color: #e3e6ec; }",
-      ":where(html.sl-dark-active) :where(body) { color: #e3e6ec; }",
-      ":where(html.sl-dark-active) :where(a:link) { color: #7ca9ff; }",
-      ":where(html.sl-dark-active) :where(a:visited) { color: #b19bff; }",
-      ":where(html.sl-dark-active) :where(input, textarea, select, button) { color-scheme: dark; }",
-      ':where(html.sl-dark-active) :where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]):not([type="button"]):not([type="submit"]):not([type="reset"]), textarea, select) { background-color: #1b1d23; color: #e3e6ec; border-color: #363a45; }',
-      ':where(html.sl-dark-active) :where(button, input[type="button"], input[type="submit"], input[type="reset"]) { background-color: #252831; color: #e3e6ec; border-color: #3a3f4b; }',
-      ":where(html.sl-dark-active) ::placeholder { color: #909398; }",
       "html.sl-dark-active ::selection { background-color: #264f78 !important; color: #f1f5f9 !important; }",
       "html.sl-dark-active input:-webkit-autofill, html.sl-dark-active textarea:-webkit-autofill, html.sl-dark-active select:-webkit-autofill { -webkit-text-fill-color: #e3e6ec !important; box-shadow: 0 0 0 1000px #1e2433 inset !important; }",
-      ":where(html.sl-dark-active) { scrollbar-color: #3a3f4b #141519; }",
       "html.sl-dark-active :fullscreen, html.sl-dark-active :-webkit-full-screen { filter: none !important; }",
     ];
 
     return [...docRules, ...shared].join("\n");
+  }
+
+  function rewriteBlendModeValue(valueStr) {
+    if (typeof valueStr !== "string" || !valueStr.trim()) return { changed: false, value: valueStr };
+    const parts = valueStr.split(",");
+    let changed = false;
+    const out = parts.map((part) => {
+      const trimmed = part.trim();
+      if (DARKENING_BLEND_MODES.has(trimmed.toLowerCase())) {
+        changed = true;
+        return "normal";
+      }
+      return trimmed;
+    });
+    return changed ? { changed: true, value: out.join(", ") } : { changed: false, value: valueStr };
   }
 
   // --- Low-Level String / Paren / Comment Helpers ---
@@ -1692,6 +1722,10 @@
         res = rewriteTokenListColors(decl.value, "outline", activeCompanions, colorApi, refBgRgb);
       } else if (SHADOW_PROPS.has(prop)) {
         res = rewriteShadowProp(decl.value, activeCompanions, colorApi);
+      } else if (prop === "mix-blend-mode" || prop === "background-blend-mode") {
+        // Darkening blend modes (darken/multiply/color-burn) are used on light cards so
+        // white product photo backgrounds vanish; on dark cards they clamp photos to black.
+        res = rewriteBlendModeValue(decl.value);
       }
       // Intentionally leave fill / stroke / stop-color untouched in stylesheets (media.js handles inline SVGs)
 
@@ -1939,8 +1973,38 @@
     return styleEl;
   }
 
+  function ensurePrependedStyleEl(root, id, cssText) {
+    const container = root.head || root.documentElement;
+    if (!container) return null;
+    let styleEl = findStyleEl(root, id);
+    if (!styleEl) {
+      const doc = getRootDocument(root);
+      if (!doc || typeof doc.createElement !== "function") return null;
+      styleEl = doc.createElement("style");
+      styleEl.id = id;
+      styleEl.setAttribute("data-superlevels", "1");
+      if (typeof container.insertBefore === "function") {
+        container.insertBefore(styleEl, container.firstChild || null);
+      } else if (typeof container.appendChild === "function") {
+        container.appendChild(styleEl);
+      }
+    } else if (
+      typeof container.insertBefore === "function" &&
+      (styleEl.parentNode !== container || container.firstChild !== styleEl)
+    ) {
+      container.insertBefore(styleEl, container.firstChild || null);
+    }
+    if (typeof cssText === "string" && styleEl.textContent !== cssText) {
+      styleEl.textContent = cssText;
+    }
+    return styleEl;
+  }
+
   function ensureOrderedRootStyles(root, isShadow) {
     const container = isShadow ? root : root.documentElement || root.head;
+    if (!isShadow) {
+      ensurePrependedStyleEl(root, BASE_DEFAULTS_STYLE_ID, buildBaseDefaultsCss());
+    }
     let dynamicEl = findStyleEl(root, DYNAMIC_STYLE_ID);
     let baseEl = findStyleEl(root, BASE_STYLE_ID);
 
@@ -2321,6 +2385,18 @@
       }
       style.setProperty("color-scheme", "dark");
       el.setAttribute("data-sl-iv", "1");
+      changedAny = true;
+    }
+
+    // 0c. Inline darkening mix-blend-mode / background-blend-mode
+    const inlineMixBlend = style.getPropertyValue("mix-blend-mode") || "";
+    if (inlineMixBlend && rewriteBlendModeValue(inlineMixBlend).changed) {
+      el.setAttribute("data-sl-unblend", "1");
+      changedAny = true;
+    }
+    const inlineBgBlend = style.getPropertyValue("background-blend-mode") || "";
+    if (inlineBgBlend && rewriteBlendModeValue(inlineBgBlend).changed) {
+      el.setAttribute("data-sl-unblend-bg", "1");
       changedAny = true;
     }
 
@@ -3025,6 +3101,12 @@
     if (el.hasAttribute && el.hasAttribute("data-sl-iv")) {
       el.removeAttribute("data-sl-iv");
     }
+    if (el.hasAttribute && el.hasAttribute("data-sl-unblend")) {
+      el.removeAttribute("data-sl-unblend");
+    }
+    if (el.hasAttribute && el.hasAttribute("data-sl-unblend-bg")) {
+      el.removeAttribute("data-sl-unblend-bg");
+    }
     fallbackAttrs.delete(el);
     restoreInlineMap(el, inlineVarOriginals);
     restoreInlineMap(el, inlineImportantOriginals);
@@ -3033,7 +3115,7 @@
   function clearRoot(root) {
     if (!root) return;
     if (typeof root === "object") rootVarContext.delete(root);
-    const styleIds = [BASE_STYLE_ID, DYNAMIC_STYLE_ID, NATIVE_STYLE_ID];
+    const styleIds = [BASE_DEFAULTS_STYLE_ID, BASE_STYLE_ID, DYNAMIC_STYLE_ID, NATIVE_STYLE_ID];
     for (let i = 0; i < styleIds.length; i++) {
       const el = findStyleEl(root, styleIds[i]);
       if (el && typeof el.remove === "function") {
@@ -3043,7 +3125,7 @@
       }
     }
 
-    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ") + ", [data-sl-esc], [data-sl-iv], [style]";
+    const selector = SL_ATTRS.map((pair) => "[" + pair[0] + "]").join(", ") + ", [data-sl-esc], [data-sl-iv], [data-sl-unblend], [data-sl-unblend-bg], [style]";
     try {
       if (typeof root.querySelectorAll === "function") {
         const els = root.querySelectorAll(selector);
@@ -3060,9 +3142,11 @@
   }
 
   const api = {
+    BASE_DEFAULTS_STYLE_ID,
     BASE_STYLE_ID,
     DYNAMIC_STYLE_ID,
     NATIVE_STYLE_ID,
+    buildBaseDefaultsCss,
     buildBaseCss,
     extractImportUrls,
     collectVarRoles,

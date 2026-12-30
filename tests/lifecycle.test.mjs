@@ -567,6 +567,16 @@ test("popup handles missing cookies API, stale refreshes, 0-degree hue, redirect
   assert.match(html, /#b52348/);
   assert.match(html, /#ff90a4/);
 
+  // Extension popup MUST NOT clamp html/body with 100vw/100vh (which collapses Chromium/Brave popups into a mini-menu)
+  assert.doesNotMatch(html, /max-width:\s*100vw/i);
+  assert.doesNotMatch(html, /max-height:\s*100vh/i);
+  assert.match(html, /html,\s*body\s*\{[^}]*width:\s*620px;[^}]*min-width:\s*620px;[^}]*height:\s*520px;[^}]*min-height:\s*520px;/s);
+  const navPages = [...html.matchAll(/data-page="([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(navPages.length >= 12);
+  for (const pageId of navPages) {
+    assert.ok(html.includes(`id="page-${pageId}"`), `missing page panel #page-${pageId}`);
+  }
+
   // 1. Cookie loader handles missing API, inaccessible tab clearing, and stale overlapping responses
   const cStart = code.indexOf("let currentUrl = \"\";");
   const cEnd = code.indexOf("function renderCookies(cookies)");

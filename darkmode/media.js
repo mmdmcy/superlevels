@@ -76,10 +76,14 @@
 
   const MEDIA_ATTRS = [
     "data-sl-media",
+    "data-sl-unblend",
+    "data-sl-unblend-bg",
     "data-sl-svg-bg",
     "data-sl-svg-fg",
     "data-sl-svg-stroke",
   ];
+
+  const DARKENING_BLEND_RE = /\b(?:darken|multiply|color-burn|plus-darker)\b/i;
 
   // Reusable bucket arrays avoid GC pressure during classification.
   const colorBucketStamp = new Uint32Array(4096);
@@ -1765,9 +1769,33 @@
     return null;
   }
 
+  function neutralizeDarkeningBlend(el) {
+    if (!el || el.nodeType !== 1 || typeof getComputedStyle !== "function") return;
+    try {
+      const cs = getComputedStyle(el);
+      if (cs && cs.mixBlendMode && DARKENING_BLEND_RE.test(cs.mixBlendMode)) {
+        el.setAttribute("data-sl-unblend", "1");
+      }
+      if (cs && cs.backgroundBlendMode && DARKENING_BLEND_RE.test(cs.backgroundBlendMode)) {
+        el.setAttribute("data-sl-unblend-bg", "1");
+      }
+      const parent = el.parentElement;
+      if (parent && parent.nodeType === 1) {
+        const pcs = getComputedStyle(parent);
+        if (pcs && pcs.mixBlendMode && DARKENING_BLEND_RE.test(pcs.mixBlendMode)) {
+          parent.setAttribute("data-sl-unblend", "1");
+        }
+      }
+    } catch (_) {
+      // Ignore detached or restricted elements.
+    }
+  }
+
   function processMediaElement(el, options) {
     if (!el || el.nodeType !== 1 || !el.tagName) return null;
     const tag = el.tagName.toLowerCase();
+
+    neutralizeDarkeningBlend(el);
 
     // Never apply filters to <picture> or <video>.
     if (tag === "picture" || tag === "video") {
@@ -1785,12 +1813,12 @@
     if (!root) return;
     if (root.nodeType === 1 && root.tagName) {
       const tag = root.tagName.toLowerCase();
-      if (tag === "img" || tag === "canvas" || tag === "svg") {
+      if (tag === "img" || tag === "picture" || tag === "video" || tag === "canvas" || tag === "svg") {
         processMediaElement(root, options);
       }
     }
     if (typeof root.querySelectorAll !== "function") return;
-    const elements = root.querySelectorAll("img, canvas, svg");
+    const elements = root.querySelectorAll("img, picture, video, canvas, svg");
     for (let i = 0; i < elements.length; i++) {
       processMediaElement(elements[i], options);
     }

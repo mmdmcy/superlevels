@@ -528,11 +528,12 @@
   function withOwnStylesDisabled(fn) {
     const ids = [
       CURTAIN_ID,
+      cssEngine.BASE_DEFAULTS_STYLE_ID,
       cssEngine.BASE_STYLE_ID,
       cssEngine.DYNAMIC_STYLE_ID,
       cssEngine.NATIVE_STYLE_ID,
       FORCE_STYLE_ID,
-    ];
+    ].filter(Boolean);
     const saved = [];
     for (const id of ids) {
       const el = document.getElementById(id);
@@ -594,10 +595,11 @@
     let verifiedDark = false;
     const idsToSuppress = [
       CURTAIN_ID,
+      cssEngine.BASE_DEFAULTS_STYLE_ID,
       cssEngine.BASE_STYLE_ID,
       cssEngine.DYNAMIC_STYLE_ID,
       FORCE_STYLE_ID,
-    ];
+    ].filter(Boolean);
     const saved = [];
     for (const id of idsToSuppress) {
       const el = document.getElementById(id);
@@ -729,6 +731,8 @@
       [data-sl-bd-l][data-sl-bd-l][data-sl-bd-l] { border-left-color: var(--sl-bd-l) !important; }
       [data-sl-bgi][data-sl-bgi][data-sl-bgi] { background-image: var(--sl-bgi) !important; }
       [data-sl-shadow][data-sl-shadow][data-sl-shadow] { box-shadow: var(--sl-shadow) !important; }
+      [data-sl-unblend][data-sl-unblend][data-sl-unblend] { mix-blend-mode: normal !important; }
+      [data-sl-unblend-bg][data-sl-unblend-bg][data-sl-unblend-bg] { background-blend-mode: normal !important; }
       [data-sl-media="invert-mono"] { filter: invert(1) hue-rotate(180deg) brightness(0.92) !important; }
       [data-sl-media="invert-diagram"] { filter: invert(0.92) hue-rotate(180deg) contrast(0.95) !important; }
       [data-sl-media="dim-bright"] { filter: brightness(0.88) contrast(0.97) !important; }
